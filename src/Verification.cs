@@ -110,8 +110,8 @@ static class Verification
                 fakeQos.Policies.Count == 2 && fakeQos.NlaValue == "1" &&
                 qosStateStorePolicyStore(orchStore) == "ActiveStore" &&
                 orch.Qos.Current?.ExtraPolicyNames?.Length == 1 &&
-                fakeBg.Policies.Count == 5 && fakeBg.CreateBatchCount == 1,
-                "Orchestrator bật trọn bộ 1 chạm (ActiveStore QoS game + GearUP + batch 5 app nền).");
+                fakeBg.Policies.Count == 7 && fakeBg.CreateBatchCount == 1,
+                "Orchestrator bật trọn bộ 1 chạm (ActiveStore QoS game + GearUP + batch 7 app nền).");
 
             await orch.DisableSession();
             Need(!orch.IsSessionActive && !fakeRt.HandleOpen && fakeRt.BackgroundScan == true && fakeBg.Policies.Count == 0 &&
@@ -142,7 +142,7 @@ static class Verification
             fakeQos.ThrowOnCreate = true;
             var rErr = await orch.EnableAll(wifiMock, settings with { AutoDriver = false });
             Need(rErr.HasErrors && rErr.Summary.Contains("Lỗi:") && orch.IsSessionActive &&
-                fakeRt.HandleOpen && fakeBg.Policies.Count == 5 && orch.Qos.Current == null,
+                fakeRt.HandleOpen && fakeBg.Policies.Count == 7 && orch.Qos.Current == null,
                 "Orchestrator cô lập lỗi DSCP để Game Mode và Giới hạn nền vẫn hoạt động.");
             fakeQos.ThrowOnCreate = false;
             await orch.DisableSession();

@@ -11,7 +11,7 @@
   1. **Wi-Fi Game Mode:** Gọi `wlanapi.dll` tắt quét nền Wi-Fi & bật Media Streaming Mode *(giữ client handle mở suốt phiên để Windows `wlansvc` không tự hoàn nguyên)*, đồng thời đặt Power Plan mục Wi-Fi sang **Maximum Performance**.
   2. **Tối ưu Driver Wi-Fi:** Đọc thuộc tính `Ndi\params` của card mạng (hỗ trợ Realtek, Intel, MediaTek, Qualcomm), tự bỏ qua nếu đã tối ưu sẵn, chỉ chỉnh các mục cần thiết và kiểm tra Ping Gateway trong 15 giây (tự động hoàn tác nếu mất kết nối).
   3. **Ưu tiên gói Game (WMM/DSCP):** Gắn nhãn DSCP `46` (EF / AC_VO) hoặc `34` (AF41 / AC_VI) qua `-PolicyStore ActiveStore` (hoạt động mượt trên cả **Windows 11 Home** lẫn Pro), hỗ trợ gắn song song cho tệp `.exe` của game và `gearup_booster.exe`.
-  4. **Giới hạn tải nền theo phiên:** Giới hạn tạm băng thông các app nền hay ăn mạng (`OneDrive.exe`, `steam.exe`, `chrome.exe`, `msedge.exe`, `qbittorrent.exe`, mặc định `3 Mb/s`) trong `ActiveStore`, tự gỡ khi tắt tối ưu.
+  4. **Giới hạn tải nền theo phiên:** Giới hạn tạm băng thông các app nền hay ăn mạng (`opera.exe`, `chrome.exe`, `msedge.exe`, `OneDrive.exe`, `wpscloudsvr.exe`, `steam.exe`, `Zalo.exe`, mặc định `3 Mb/s`) trong `ActiveStore`, tự gỡ khi tắt tối ưu.
 - **Giám sát GearUP Booster & Tự động tối ưu:**
   - Tự phát hiện 4 trạng thái: `Chưa mở`, `Đã mở · Chưa Boost`, `Đang Boost ổn định`, và `Lỗi / Mất kết nối` (kiểm tra tiến trình `gearup_booster`, driver `gunetfilter`, bảng kết nối TCP/UDP relay và Gateway; có chống báo nhầm 2 nhịp).
   - Tùy chọn tự động bật tối ưu Wi-Fi ngay khi GearUP bắt đầu Boost (`AutoOptimizeOnGearUp`).

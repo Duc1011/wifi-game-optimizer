@@ -12,7 +12,7 @@ record OptimizerSettings(
     bool AutoBgThrottle = true,
     string GameExecutable = "wwm.exe",
     int DscpValue = 46,
-    string ThrottleApps = "OneDrive.exe, steam.exe, chrome.exe, msedge.exe, qbittorrent.exe",
+    string ThrottleApps = "opera.exe, chrome.exe, msedge.exe, OneDrive.exe, wpscloudsvr.exe, steam.exe, Zalo.exe",
     int ThrottleMbps = 3,
     bool MinimizeToTrayWhenActive = true,
     bool AutoDscpGearUp = true,

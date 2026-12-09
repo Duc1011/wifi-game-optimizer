@@ -1,4 +1,4 @@
-param([string]$OutputDirectory)
+﻿param([string]$OutputDirectory)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -14,10 +14,11 @@ if (!(Test-Path -LiteralPath $iconPath)) {
 }
 
 $dotnet = (Get-Command dotnet.exe).Source
-$sdk = & $dotnet --list-sdks | Where-Object { $_ -match '^10\.' }
+$sdk = & $dotnet --list-sdks | Where-Object { $_ -match '^(8|10)\.' }
 if ($sdk) {
     & $dotnet publish (Join-Path $root 'WiFiGameOptimizer.csproj') -c Release -o $output -r win-x64 --self-contained false
     if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed.' }
+    Write-Output "Built $output\WiFiGameOptimizer.exe (v1.1 · .NET 8 SDK)"
     return
 }
 
@@ -44,7 +45,7 @@ function Find-Runtime($name) {
 }
 $core = Find-Runtime 'Microsoft.NETCore.App'
 $desktop = Find-Runtime 'Microsoft.WindowsDesktop.App'
-if (!$core -or !$desktop -or !(Test-Path -LiteralPath $csc)) { throw 'Install the .NET 10 SDK or the .NET 8 desktop runtime and Roslyn.' }
+if (!$core -or !$desktop -or !(Test-Path -LiteralPath $csc)) { throw 'Install the .NET 8 SDK (or .NET 10 SDK) or the .NET 8 desktop runtime and Roslyn.' }
 $references = Get-ChildItem $core.FullName,$desktop.FullName -Filter '*.dll' | Group-Object Name | ForEach-Object {
     foreach ($dll in $_.Group) {
         try { [void][Reflection.AssemblyName]::GetAssemblyName($dll.FullName); '/reference:' + $dll.FullName; break } catch [BadImageFormatException] {}
@@ -58,4 +59,4 @@ if ($LASTEXITCODE -ne 0) { throw 'Roslyn build failed.' }
 $legacy = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 & $legacy /nologo /target:winexe /optimize+ /r:System.Windows.Forms.dll "/win32icon:$iconPath" "/win32manifest:$manifestPath" "/out:$output\WiFiGameOptimizer.exe" (Join-Path $root 'tools\Launcher.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed.' }
-Write-Output "Built $output\WiFiGameOptimizer.exe (Windows Desktop .NET 8)"
+Write-Output "Built $output\WiFiGameOptimizer.exe (v1.1 · Windows Desktop .NET 8)"

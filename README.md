@@ -1,135 +1,146 @@
-# Wi-Fi Game Optimizer
+# Wi-Fi Game Optimizer `v1.1`
 
-Ứng dụng Windows 10/11 (WinForms .NET 8 / x64) tối giản **1 chạm tối ưu mạng Wi-Fi cho chơi game**, tích hợp **giám sát GearUP Booster thời gian thực**, **thông báo 2 lớp**, thu nhỏ gọn xuống khay hệ thống và ghim trực tiếp lên thanh Taskbar.
+Ứng dụng Windows 10/11 (WinForms .NET 8 / x64, zero NuGet) tối giản **1 màn hình ghim Taskbar — 1 chạm tối ưu mạng Wi-Fi cho chơi game**, tối ưu chuyên sâu cho **Realtek RTL8852BE Wi-Fi 6**, **Where Winds Meet (`wwm.exe`)** và **GearUP Booster** (`gearup_booster.exe` / `gunetfilter`), tuyệt đối **không bloat / không thêm tab đo đạc** và **chống placebo 100%**.
 
----
-
-## 1. Trong project này có gì?
-
-### Tính năng chính
-- **Tối ưu 1 chạm (`BẬT TỐI ƯU WI-FI CHO GAME`):** Bật đồng thời 4 lớp tối ưu Wi-Fi cho phiên chơi game và thu gọn xuống khay hệ thống khi bấm `X`.
-  1. **Wi-Fi Game Mode:** Gọi `wlanapi.dll` tắt quét nền Wi-Fi & bật Media Streaming Mode *(giữ client handle mở suốt phiên để Windows `wlansvc` không tự hoàn nguyên)*, đồng thời đặt Power Plan mục Wi-Fi sang **Maximum Performance**.
-  2. **Tối ưu Driver Wi-Fi:** Đọc thuộc tính `Ndi\params` của card mạng (hỗ trợ Realtek, Intel, MediaTek, Qualcomm), tự bỏ qua nếu đã tối ưu sẵn, chỉ chỉnh các mục cần thiết và kiểm tra Ping Gateway trong 15 giây (tự động hoàn tác nếu mất kết nối).
-  3. **Ưu tiên gói Game (WMM/DSCP):** Gắn nhãn DSCP `46` (EF / AC_VO) hoặc `34` (AF41 / AC_VI) qua `-PolicyStore ActiveStore` (hoạt động mượt trên cả **Windows 11 Home** lẫn Pro), hỗ trợ gắn song song cho tệp `.exe` của game và `gearup_booster.exe`.
-  4. **Giới hạn tải nền theo phiên:** Giới hạn tạm băng thông các app nền hay ăn mạng (`opera.exe`, `chrome.exe`, `msedge.exe`, `OneDrive.exe`, `wpscloudsvr.exe`, `steam.exe`, `Zalo.exe`, mặc định `3 Mb/s`) trong `ActiveStore`, tự gỡ khi tắt tối ưu.
-- **Giám sát GearUP Booster & Tự động tối ưu:**
-  - Tự phát hiện 4 trạng thái: `Chưa mở`, `Đã mở · Chưa Boost`, `Đang Boost ổn định`, và `Lỗi / Mất kết nối` (kiểm tra tiến trình `gearup_booster`, driver `gunetfilter`, bảng kết nối TCP/UDP relay và Gateway; có chống báo nhầm 2 nhịp).
-  - Tùy chọn tự động bật tối ưu Wi-Fi ngay khi GearUP bắt đầu Boost (`AutoOptimizeOnGearUp`).
-- **Thông báo 2 lớp & Icon khay đổi màu:**
-  - Icon khay hệ thống tự đổi chấm màu theo trạng thái (chờ / Xanh lá đang tối ưu / Đỏ khi có lỗi mạng hoặc GearUP).
-  - Thông báo góc màn hình Windows (chống spam theo cooldown) khi tối ưu xong, khi GearUP Boost / rớt kết nối / tắt đột ngột, hoặc khi Wi-Fi rớt khỏi Router.
-- **Gợi ý kênh Router:** Quét AP xung quanh (thụ động hoặc chủ động 3,5s), cảnh báo nếu đang dùng **kênh DFS**, và gợi ý kênh 5 GHz **non-DFS 80 MHz** sạch nhất (`36–48` hoặc `149–161`).
-- **Hoàn tác an toàn 100%:** Lưu bản sao lưu trước khi chỉnh trong `%LOCALAPPDATA%\WiFiGameOptimizer` để **Khôi phục tất cả mặc định** bất cứ lúc nào, kèm tự động khôi phục các trạng thái tạm nếu ứng dụng bị tắt đột ngột.
+> **Bảo toàn mốc `v1.0`:** Mốc `v1.0` được lưu tại commit `b5f2583` (`git tag -a v1.0 b5f2583`). Bản `v1.1` (`1.1.0`) tương thích ngược hoàn toàn với các tệp cấu hình và sao lưu `v1.0` trong `%LOCALAPPDATA%\WiFiGameOptimizer\`.
 
 ---
 
-## 2. Cấu trúc thư mục & Thành phần tệp
+## 1. Triết lý thiết kế: 1 Màn hình Tối giản & Chống Placebo
+
+- **Giữ nguyên 1 màn hình tối giản (`560×708`):** Không thêm tab biểu đồ, không bảng đo ping/jitter dạng telemetry, không ghi bất kỳ tệp `.jsonl` nào. Cài đặt nâng cao được gom gọn vào nút `⚙` trên Header.
+- **Chính sách Anti-Placebo tuyệt đối:**
+  - **Không** tự ý đổi DNS hệ thống (`Set-DnsClientServerAddress` / `netsh interface ip set dns`).
+  - **Không** ghi `TcpAckFrequency = 1`, `TCPNoDelay`, `NetworkThrottlingIndex`, `SystemResponsiveness` hay các lệnh `netsh int tcp` placebo.
+  - **Không** chạm khóa ẩn ngoài `Ndi\params` chuẩn của driver và `NetAdapterRsc` (`Get/Disable/Enable-NetAdapterRsc`).
+
+---
+
+## 2. Tính năng trọng tâm `v1.1`
+
+1. **Wi-Fi Game Mode (`src/WifiGameMode.cs`):**
+   - Tắt quét nền Wi-Fi & bật Media Streaming qua `wlanapi.dll` (giữ client handle mở suốt phiên, tự phục hồi handle sau Sleep/Resume hoặc Wi-Fi reconnect via `EnsureApplied`).
+   - Đặt Power Plan Wi-Fi = **Max Perf** và tắt **PCIe ASPM (`0/0`)** theo phiên qua `powrprof.dll` (tránh micro-stutter 20–200ms trên RTL8852BE, tự hoàn nguyên khi tắt/thoát/crash).
+2. **Tối ưu Driver Wi-Fi & Tắt WDI RSC (`src/WifiAdapterTuner.cs`):**
+   - Chỉnh `Ndi\params` (Realtek/Intel/MediaTek/Qualcomm) + tắt Wi-Fi WDI RSC (`Disable-NetAdapterRsc -IPv4 -IPv6`), kiểm tra Gateway 15s và bảo toàn `nic-backup.json` cũ nếu lỗi trước lúc ghi (`!wrote`).
+   - **Chặn rớt trận (`allowAdapterRestart: false`):** Khi Game hoặc GearUP đang chạy (hoặc khi Auto-On), bỏ qua cả chỉnh Driver lẫn RSC để không bao giờ gây `Restart-NetAdapter` giữa trận.
+3. **Batch DSCP + Giới hạn tải nền thông minh (`src/GameQos.cs`, `src/BackgroundThrottle.cs`, `src/OptimizerOrchestrator.cs`):**
+   - Gộp DSCP (`46 · EF` hoặc `34 · AF41`, `ActiveStore` cho nhiều game `.exe` + `gearup_booster.exe`) và Throttle app nền thành **1 lần gọi PowerShell batch** với cô lập lỗi từng phần.
+   - Sửa vòng lặp `Do not use NLA` sau reboot (`SyncActiveState()` xóa `qos-backup.json` và giữ `nla-backup.json` mà không xóa registry giữa các lần boot; `Khôi phục tất cả mặc định` mới hoàn nguyên NLA).
+   - Giới hạn app nền gắn thêm `-DSCPAction 8` (`WMM AC_BK`), tự loại trừ toàn bộ Game + `gearup_booster.exe`, kèm tùy chọn chặn tải nền Windows theo phiên (**Wi-Fi Metered `cost=Fixed` + tạm dừng `BITS` user jobs**).
+4. **Giám sát Wi-Fi nội bộ vs GearUP/ISP & Gợi ý kênh (`src/WifiInfo.cs`, `src/GearUpMonitor.cs`, `src/WifiChannelAdvisor.cs`):**
+   - Đo RTT Ping Gateway (`> 40ms` trong 2 nhịp cảnh báo **Wi-Fi nội bộ lag** mà không báo nhầm lỗi GearUP), hỗ trợ bảng TCP/UDP IPv6 (`AF_INET6`), phát hiện tunnel treo `0 B/s` qua `GetProcessIoCounters`, và lắng nghe `WlanRegisterNotification` bắt nhảy kênh DFS/reconnect tức thì.
+   - Gợi ý kênh Router đọc thêm `IE 11` (QBSS Channel Utilization), `IE 221` (`WMM IE`), và tính đúng chồng lấn băng thông **160 MHz** (`36..64`, `100..128`).
+5. **Trải nghiệm 0 chạm & Hiệu năng nền (`src/MainForm.cs`, `src/StateStore.cs`, `src/NotificationService.cs`, `src/Theme.cs`, `src/TaskbarIdentity.cs`):**
+   - Cache JSON trong RAM, bỏ quét `Ndi\params` & cập nhật UI khi ẩn khay, giãn nhịp ping Gateway khi idle.
+   - Vá deadlock lúc đóng app (`.ConfigureAwait(false)` + timeout 8s), `OnSessionEnding` khôi phục đồng bộ không spawn PowerShell.
+   - Tự bật tối ưu khi phát hiện Game/GearUP Boost & tự tắt sau `45s` (tùy chỉnh `15–300s`) khi cả Game lẫn GearUP dừng.
+   - Hỗ trợ `--tray`, Scheduled Task `ONLOGON` `RunLevel=Highest` (`0 UAC`), bấm `X` ẩn khay luôn, Menu tối + 1 chạm tray + `"Tạm tắt giới hạn tải nền"`, chấm trạng thái trên icon Taskbar (`ITaskbarList3::SetOverlayIcon`), thông báo thông minh nhận biết Fullscreen (`Tất cả` / `Chỉ lỗi` / `Tắt`).
+
+---
+
+## 3. Bảng đối chiếu 17/17 ý tưởng (`v1.0` → `v1.1`)
+
+| # | Ý tưởng (Nhóm) | Trạng thái ở `v1.1` | Vị trí mã nguồn | Ghi chú kỹ thuật & phạm vi |
+| --- | --- | --- | --- | --- |
+| **1** | Tắt `PCIe ASPM = Off` theo phiên (G1) | **Đã triển khai** | `src/WifiGameMode.cs` | Dùng `powrprof.dll` (`501a4d13-...` / `ee12f906-...`) tắt `0/0` khi bật phiên, tự hoàn nguyên khi tắt/crash; 0 lần restart card. |
+| **2** | Cắt 80–90% tải nền khi ẩn khay (G1) | **Đã triển khai** | `src/StateStore.cs`, `src/MainForm.cs` | Cache JSON theo `(File, Type)` trong RAM; bỏ `RefreshState()` khi ẩn khay; cache `NicTuner.Read`; giãn nhịp ping Gateway 4 nhịp (~14s) khi idle. |
+| **3** | Vá deadlock đóng app & tối ưu tắt máy (G1) | **Đã triển khai** | `src/MainForm.cs`, `src/OptimizerOrchestrator.cs`, `src/GameQos.cs`, `src/BackgroundThrottle.cs`, `src/WifiAdapterTuner.cs` | Thêm `.ConfigureAwait(false)` toàn bộ backend; `CleanupTransientSync()` chạy off-context timeout 8s; `OnSessionEnding` chỉ gọi P/Invoke & `netsh` đồng bộ (không PowerShell). |
+| **4** | Chặn restart card khi Game/GearUP chạy (G1) | **Đã triển khai** | `src/OptimizerOrchestrator.cs`, `src/MainForm.cs` | `allowAdapterRestart = false` khi `fromAuto` hoặc `GearUP Boosting` hoặc `GameRunning`; bỏ qua cả `NicTuner.Apply` lẫn `WriteRscState`. |
+| **5** | Tự phục hồi `WLAN handle` sau Sleep/Reconnect (G1) | **Đã triển khai** | `src/WifiGameMode.cs`, `src/MainForm.cs` | `WifiGameMode.EnsureApplied()` + `PowerModeChanged (Resume)` + `WlanNotificationWatcher`. |
+| **6** | Sửa vòng lặp NLA & gộp batch DSCP+Throttle (G1) | **Đã triển khai** | `src/GameQos.cs`, `src/BackgroundThrottle.cs`, `src/OptimizerOrchestrator.cs` | Sửa `IsAlreadyApplied` kiểm tra `"ActiveStore"`; `SyncActiveState()` xóa `qos-backup.json` & giữ `nla-backup.json` không xóa registry; `ApplyCombinedSessionAsync` gộp 1 PowerShell batch. |
+| **7** | Tắt Wi-Fi WDI RSC (`Disable-NetAdapterRsc`) (G2) | **Đã triển khai** | `src/WifiAdapterTuner.cs` | Đọc/tắt `IPv4`/`IPv6` RSC lưu vào `nic-backup.json`, hoàn nguyên trong `Restore()`, bỏ qua êm nếu driver không hỗ trợ. |
+| **8** | Vá điểm mù Throttle chiều tải xuống (G2) | **Đã triển khai** | `src/BackgroundThrottle.cs` | Gắn `-DSCPAction 8` (`AC_BK`), loại trừ tất cả Game + `gearup_booster.exe`, thêm Wi-Fi Metered `cost=Fixed` + tạm dừng user `BITS` jobs theo phiên. |
+| **9** | Phân biệt Wi-Fi nội bộ vs GearUP/ISP + IPv6 + DFS (G2) | **Đã triển khai** | `src/WifiInfo.cs`, `src/GearUpMonitor.cs`, `src/MainForm.cs` | `PingGatewayEx` cảnh báo `LocalWifiLag` (`> 40ms` 2 nhịp); `AF_INET6` TCP/UDP; `TunnelStallTracker` (`GetProcessIoCounters`); `WlanNotificationWatcher`. |
+| **10** | Nâng cấp Gợi ý kênh Router (G2) | **Đã triển khai** | `src/WifiChannelAdvisor.cs` | Đọc `IE 11` (QBSS %), `IE 221` (WMM IE), sửa chồng lấn `Band160Group` (`36..64`, `100..128`). |
+| **11** | Vòng đời tự động: Auto-On + Auto-Off 45s (G3) | **Đã triển khai** | `src/MainForm.cs`, `src/StateStore.cs` | Tự bật khi Game/GearUP chạy; tự tắt sau `AutoOffDelaySeconds` (mặc định 45s) khi cả 2 dừng (chỉ đếm khi đã thấy Game/Boost trong phiên). |
+| **12** | Tự khởi động `--tray` + `ONLOGON` Highest + `X` ẩn khay (G3) | **Đã triển khai** | `src/Program.cs`, `src/TaskbarIdentity.cs`, `src/MainForm.cs` | `--tray` ẩn ngay khi mở (vẫn chạy `OnStartup` qua `CreateHandle`/`BeginInvoke`); Scheduled Task XML `HighestAvailable` 0 UAC; `MinimizeToTrayAlways`. |
+| **13** | Tray 1 chạm + Dark Menu + Tạm tắt Throttle + Overlay (G3) | **Đã triển khai** | `src/Theme.cs`, `src/TaskbarIdentity.cs`, `src/MainForm.cs` | Bỏ `ShowFromTray()` khi bấm bật/tắt ở tray; menu `"Tạm tắt giới hạn tải nền"`; `DarkMenuRenderer`; `DWMWA_USE_IMMERSIVE_DARK_MODE`; `ITaskbarList3::SetOverlayIcon`. |
+| **14** | Thông báo thông minh cho Fullscreen (G3) | **Đã triển khai** | `src/NotificationService.cs`, `src/MainForm.cs` | 3 chế độ (`All`/`ErrorsOnly`/`Off`); `SHQueryUserNotificationState` + âm báo nhẹ; click `gearup_remind` bật tối ưu; gộp tip đóng cửa sổ qua `NotificationService`. |
+| **15** | Multi-game + Cửa sổ đang chạy + `⚙ Cài đặt` + GearUP action (G3) | **Chọn lọc (Có giới hạn)** | `src/MainForm.cs` | **Đưa vào:** Nhiều `.exe`, `"Chọn từ cửa sổ đang chạy"`, gom `⚙` lên Header, nút `"Tối ưu ngay"` trên `gearUpBar`, `ToolTip`, `NumericUpDown`. **Hoãn/Bỏ:** Không thêm tab, không nới chiều cao cửa sổ, không làm profile riêng từng game để giữ giao diện 1 màn hình tối giản. |
+| **16** | Đóng gói gọn (`Launcher.cs`, `--exit-graceful`) + 4 edge cases (G4) | **Đã triển khai** | `tools/Launcher.cs`, `WiFiGameOptimizer.csproj`, `build.ps1`, `Install-App.ps1`, `Uninstall-App.ps1`, `src/Program.cs`, `src/GearUpMonitor.cs`, `src/WifiAdapterTuner.cs` | `Launcher.cs` thoát sớm chế độ GUI; thống nhất `net8.0-windows`; retry `ERROR_INSUFFICIENT_BUFFER (122)`; giữ `nic-backup.json` khi `!wrote`; `--relaunch` mutex wait; xoay vòng `error.log` 256 KB. |
+| **17** | Chính sách Anti-Placebo bắt buộc (G4) | **Bắt buộc (P0)** | Toàn bộ `src/` & `tests/` | Cấm DNS, `TcpAckFrequency`, `TCPNoDelay`, `NetworkThrottlingIndex`, `SystemResponsiveness`, `netsh int tcp`, và tệp `.jsonl`. |
+
+---
+
+## 4. Cấu trúc dự án
 
 ```text
 C:\Wififix\
-├── WiFiGameOptimizer.csproj   # Cấu hình dự án .NET Desktop x64 (chỉ định app.ico, app.manifest)
-├── build.ps1                  # Script build (hỗ trợ .NET 10 SDK hoặc fallback .NET 8 Runtime + VS Roslyn csc.exe)
-├── Install-App.ps1            # Build & cài vào Downloads\Programs\WiFiGameOptimizer kèm shortcut ghim Taskbar
-├── Uninstall-App.ps1          # Gỡ cài đặt và toàn bộ shortcut (giữ nguyên thư mục backup nếu cần khôi phục)
-├── .gitignore                 # Bỏ qua artifacts/, bin/, obj/, .build/, *.user
-├── README.md                  # Tài liệu tổng quan kiến trúc & hướng dẫn sử dụng
-├── STATUS.md                  # Trạng thái kiểm thử & cấu trúc tổng thể của repo
+├── WiFiGameOptimizer.sln                # Solution gồm app chính & bộ test MSTest
+├── WiFiGameOptimizer.csproj             # Dự án chính net8.0-windows (x64, v1.1.0)
+├── build.ps1                            # Build via .NET 8/10 SDK hoặc fallback Roslyn + .NET 8 Runtime
+├── Install-App.ps1                      # Cài vào Downloads\Programs\WiFiGameOptimizer + --exit-graceful + shortcuts
+├── Uninstall-App.ps1                    # Gỡ cài đặt, xóa Scheduled Task & shortcuts
+├── README.md / STATUS.md
 ├── assets\
-│   ├── app.ico                # Icon đa độ phân giải của Wi-Fi Game Optimizer
-│   └── app.manifest           # Manifest yêu cầu quyền Quản trị (requireAdministrator) & DPI PerMonitorV2
+│   ├── app.ico
+│   └── app.manifest                     # v1.1.0.0, requireAdministrator, PerMonitorV2
 ├── tools\
-│   ├── Launcher.cs            # Native .NET Framework launcher gọi dotnet.exe WiFiGameOptimizer.dll
-│   └── MakeIcon.ps1           # Script tạo assets\app.ico bằng System.Drawing
-└── src\
-    ├── Program.cs             # Entry point, single-instance Mutex + EventWaitHandle đánh thức cửa sổ khay, CLI flags
-    ├── MainForm.cs            # Giao diện 1 màn hình (560x708), sự kiện, Timer giám sát nền 3,5s & hộp thoại cài đặt
-    ├── Theme.cs               # Bảng màu Dark UI, StyledButton tự giữ màu khi bật/tắt Enabled, DataGridView
-    ├── TaskbarIdentity.cs     # Gán AppUserModelID ("WiFiGameOptimizer.App") cho Process, HWND & tạo .lnk ghim Taskbar
-    ├── StateStore.cs          # Lưu/đọc cấu hình & bản sao lưu JSON nguyên tử tại %LOCALAPPDATA%\WiFiGameOptimizer
-    ├── OptimizerOrchestrator.cs # Điều phối EnableAll / DisableSession / RestoreAllDefaults / RecoverCrashBackups
-    ├── WifiInfo.cs            # Đọc trạng thái adapter Wi-Fi, PHY, băng tần, kênh, RSSI, tốc độ & Ping Gateway (ICMP)
-    ├── WifiGameMode.cs        # Bật/tắt Wi-Fi Background Scan, Media Streaming (giữ session handle) & Power Plan Wi-Fi
-    ├── WifiAdapterTuner.cs    # Đọc/ghi Ndi\params card Wi-Fi (Realtek/Intel/MediaTek/Qualcomm) & hoàn tác nếu mất mạng
-    ├── GameQos.cs             # Quản lý NetQosPolicy DSCP 46/34 (-PolicyStore ActiveStore) cho game & GearUP + NLA registry
-    ├── BackgroundThrottle.cs  # Tạo/gỡ theo batch quy tắc giới hạn băng thông app nền (-PolicyStore ActiveStore)
-    ├── WifiChannelAdvisor.cs  # Đọc WlanGetNetworkBssList, phân tích IE độ rộng kênh & chấm điểm nhiễu kênh 2,4/5 GHz
-    ├── GearUpMonitor.cs       # Probe tiến trình GearUP, driver gunetfilter, bảng TCP/UDP (iphlpapi.dll) & state machine
-    ├── NotificationService.cs # Vẽ icon chấm màu trạng thái khay hệ thống & phát BalloonTip chống spam theo cooldown
-    └── Verification.cs        # Bộ test tự động --check (offline với fake backends) và --check-live (chỉ đọc trên Windows)
+│   ├── Launcher.cs                      # Native launcher v1.1 (thoát sớm ở GUI mode)
+│   └── MakeIcon.ps1
+├── src\
+│   ├── AssemblyInfo.cs                  # Metadata 1.1.0 + InternalsVisibleTo("WiFiGameOptimizer.Tests")
+│   ├── Program.cs                       # --tray, --relaunch, --exit-graceful, --check, --ui-check, log rotation
+│   ├── MainForm.cs                      # Giao diện 1 màn hình 560×708, vòng đời Auto-On/Off, Settings dialog
+│   ├── Theme.cs                         # Dark palette, StyledButton, DarkMenuRenderer, Dark Title Bar
+│   ├── TaskbarIdentity.cs               # AppUserModelID, SetOverlayIcon, StartupTaskHelper (ONLOGON Highest)
+│   ├── StateStore.cs                    # RAM cache, atomic JSON, di trú v1.0 -> v1.1, ParseGameExecutables
+│   ├── OptimizerOrchestrator.cs         # SemaphoreSlim, allowAdapterRestart, batch QoS+Throttle, SetThrottlePaused
+│   ├── WifiInfo.cs                      # Adapter, Radio, ProfileName, PingGatewayEx (RTT), WlanNotificationWatcher
+│   ├── WifiGameMode.cs                  # WLAN BackgroundScan/MediaStreaming, WifiPowerPlan, PCIe ASPM, EnsureApplied
+│   ├── WifiAdapterTuner.cs              # Ndi\params, Disable/Enable-NetAdapterRsc, bảo toàn backup !wrote
+│   ├── GameQos.cs                       # ActiveStore DSCP 46/34 cho multi-game + GearUP, NLA backup tách biệt
+│   ├── BackgroundThrottle.cs            # Batch WFR_Limit_* (-DSCPAction 8), loại trừ game/GearUP, Metered + BITS
+│   ├── WifiChannelAdvisor.cs            # IE 11 QBSS, IE 221 WMM, Band160Group overlap
+│   ├── GearUpMonitor.cs                 # IPv4+IPv6 TCP/UDP, error 122 retry, LocalWifiLag, TunnelStallTracker
+│   ├── NotificationService.cs           # All/ErrorsOnly/Off, SHQueryUserNotificationState fullscreen, click action
+│   └── Verification.cs                  # Bộ kiểm tra offline --check & live read-only --check-live
+└── tests\
+    ├── run-tests.ps1                    # Tự chọn dotnet test (khi có SDK+NuGet) hoặc offline Roslyn runner
+    └── WiFiGameOptimizer.Tests\
+        ├── WiFiGameOptimizer.Tests.csproj
+        ├── OfflineTestShim.cs           # Shim MSTest tối giản cho máy không có .NET SDK / NuGet
+        ├── TestFakes.cs
+        ├── StateStoreTests.cs
+        ├── WifiGameModeTests.cs
+        ├── WifiAdapterTunerTests.cs
+        ├── OptimizerOrchestratorTests.cs
+        ├── GameQosAndThrottleTests.cs
+        ├── GearUpAndChannelTests.cs
+        ├── NotificationAndTrayLifecycleTests.cs
+        └── AntiPlaceboAndIntegrityTests.cs
 ```
 
 ---
 
-## 3. Cấu tạo & Kiến trúc hoạt động
+## 5. Build, Cài đặt & Kiểm thử
 
-### Sơ đồ luồng 3 lớp
-
-```mermaid
-flowchart TD
-    UI["Lớp Giao diện & Khay hệ thống (MainForm, Theme, NotificationService, TaskbarIdentity)"]
-    CORE["Lớp Điều phối & Giám sát (OptimizerOrchestrator, GearUpMonitor, StateStore)"]
-    WIN["Lớp Tương tác Windows chuẩn"]
-
-    UI --> CORE
-    CORE --> WIN
-
-    WIN --> WLAN["wlanapi.dll & powrprof.dll (Game Mode, BSS Channels, Power Plan)"]
-    WIN --> NIC["Registry Ndi\params & Set-NetAdapterAdvancedProperty (Driver Wi-Fi)"]
-    WIN --> QOS["NetQos -PolicyStore ActiveStore & Tcpip\QoS (DSCP Game/GearUP, Throttle nền)"]
-    WIN --> PROBE["iphlpapi.dll & advapi32.dll (Đọc socket TCP/UDP, Ping Gateway, driver gunetfilter)"]
-```
-
-### Tác động lên hệ thống (Minh bạch hoàn toàn)
-
-| Thành phần | Phạm vi tác động | Cách hoàn tác |
-| --- | --- | --- |
-| **Wi-Fi Game Mode** | Tạm thời trong phiên chạy (tắt quét nền & bật Media Streaming trong RAM qua `wlanapi.dll`, Power Wi-Fi = Max Perf) | Tự trả nguyên bản khi bấm Tắt tối ưu, đóng app, hoặc khởi động lại Windows |
-| **Giới hạn tải nền** | Tạm thời trong phiên (`New-NetQosPolicy -PolicyStore ActiveStore`, giới hạn `1–100 Mb/s` trên các `.exe` nền đã chọn) | Tự gỡ khi tắt phiên hoặc khởi động lại Windows |
-| **Ưu tiên DSCP / QoS** | `ActiveStore` cho `<game>.exe` + `gearup_booster.exe` và khóa `HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\QoS\Do not use NLA = 1` | Tự xóa khi khởi động lại (`SyncActiveState`), hoặc gỡ sạch qua `Khôi phục tất cả mặc định` |
-| **Driver Wi-Fi nâng cao** | Chỉnh trực tiếp cài đặt nâng cao của card Wi-Fi (tương đương *Device Manager → Advanced*), ví dụ Realtek RTL8852BE: `LpsEn=Low`, `MCCSup=Disabled`, `RegRoamLevel=Lowest`, `PreferBand=5G first` | Lưu toàn bộ giá trị cũ vào `nic-backup.json`; hoàn nguyên 1 chạm qua `Khôi phục tất cả mặc định` |
-| **Sóng Wi-Fi, Kênh & GearUP** | **Chỉ đọc** (`WlanQueryInterface`, `WlanGetNetworkBssList`, `GetExtendedTcpTable`, `GetExtendedUdpTable`, `OpenServiceW`) | Không chỉnh sửa gì lên Router hay tệp của GearUP |
-
-- **Thư mục lưu dữ liệu & sao lưu:** `%LOCALAPPDATA%\WiFiGameOptimizer\` (`settings.json`, `nic-backup.json`, `qos-backup.json`, `wifi-gamemode.json`, `throttle-backup.json`). Ứng dụng **không** ghi log nhật ký `.jsonl`.
-- **Single-instance:** Sử dụng Mutex `Local\WiFiGameOptimizer_Mutex` và sự kiện `Local\WiFiGameOptimizer_Wake`; nếu app đang thu nhỏ ở khay hệ thống mà bạn bấm icon ngoài Taskbar lần nữa, cửa sổ cũ sẽ tự bật lên lại.
-
----
-
-## 4. Yêu cầu, Cài đặt & Sử dụng
-
-### Yêu cầu
-- **Chạy ứng dụng:** Windows 10 / 11 (64-bit) đã cài **.NET 8 Desktop Runtime (`Microsoft.WindowsDesktop.App 8.0.x`)**.
-- **Build từ mã nguồn:** Có sẵn .NET 10 SDK **hoặc** Visual Studio / Build Tools với Roslyn (`csc.exe`) + .NET 8 Desktop Runtime.
-
-### Build & Cài đặt 1 lệnh
-Tại PowerShell trong thư mục `C:\Wififix`:
-
-```powershell
-.\Install-App.ps1
-```
-
-Script sẽ build ra `artifacts\win-x64\` (gồm 3 tệp đi kèm bắt buộc: `WiFiGameOptimizer.exe`, `WiFiGameOptimizer.dll`, `WiFiGameOptimizer.runtimeconfig.json`), cài vào `%USERPROFILE%\Downloads\Programs\WiFiGameOptimizer\` và tạo shortcut có sẵn `AppUserModelID` tại:
-- `Downloads\Programs\Wi-Fi Game Optimizer.lnk`
-- Desktop & Start Menu
-
-**Cách ghim lên thanh Taskbar:** Chuột phải shortcut **Wi-Fi Game Optimizer** → **Show more options** → **Pin to taskbar** *(hoặc mở app rồi chuột phải icon trên Taskbar → Pin to taskbar)*.
-
-### Quy trình sử dụng chuẩn cùng GearUP Booster
-1. Mở **Wi-Fi Game Optimizer** → bấm **`BẬT TỐI ƯU WI-FI CHO GAME`** → bấm **`X`** thu gọn xuống khay hệ thống *(hoặc để app tự bật khi GearUP vào trạng thái Boost)*.
-2. Mở **GearUP Booster** → bấm **Boost** game → mở game và chơi.
-3. Chơi xong: tắt game → **Stop Boost** trong GearUP → chuột phải icon **Wi-Fi Game Optimizer** ở khay hệ thống chọn **`Tắt tối ưu & Khôi phục`** *(hoặc **`Thoát & Khôi phục gốc`**)*.
-
-> Lưu ý: Không thêm các tệp `.exe` của GearUP vào danh sách `Giới hạn tải nền`. Nếu Wi-Fi báo đang ở kênh **DFS**, hãy dùng nút **`Gợi ý kênh Router`** để chọn kênh 5 GHz non-DFS (`36–48` hoặc `149–161`) cấu hình trong trang quản trị Router.
-
----
-
-## 5. Gỡ cài đặt & Kiểm thử dành cho lập trình viên
-
-- **Gỡ cài đặt:** chạy `.\Uninstall-App.ps1` (gỡ thư mục cài đặt và toàn bộ shortcut).
-- **Build & chạy bộ kiểm thử:**
-
+### Build & Chạy kiểm thử trên máy có .NET 8 Desktop Runtime + VS BuildTools (không cần .NET SDK)
 ```powershell
 .\build.ps1
-dotnet .\artifacts\win-x64\WiFiGameOptimizer.dll --check       # 34 unit tests (offline với mock backends)
-dotnet .\artifacts\win-x64\WiFiGameOptimizer.dll --check-live  # Kiểm tra chỉ đọc trên Wi-Fi, Driver & GearUP thật
-dotnet .\artifacts\win-x64\WiFiGameOptimizer.dll --ui-check    # Render kiểm tra UI, AppUserModelID và chụp main.png
+dotnet .\artifacts\win-x64\WiFiGameOptimizer.dll --check
+.\tests\run-tests.ps1
+```
+
+### Kiểm tra giao diện (`--ui-check`) và kiểm tra live chỉ đọc (`--check-live`)
+```powershell
+$env:WIFI_OPTIMIZER_DATA = "$env:TEMP\wgo-ui-check"
+dotnet .\artifacts\win-x64\WiFiGameOptimizer.dll --ui-check
+Remove-Item Env:WIFI_OPTIMIZER_DATA -ErrorAction SilentlyContinue
+Remove-Item "$env:TEMP\wgo-ui-check" -Recurse -Force -ErrorAction SilentlyContinue
+
+dotnet .\artifacts\win-x64\WiFiGameOptimizer.dll --check-live
+```
+
+### Trong môi trường có `.NET 8 SDK` + NuGet
+```powershell
+dotnet build WiFiGameOptimizer.sln -c Release
+dotnet test WiFiGameOptimizer.sln -c Release --no-build
+```
+
+### Cài đặt / Gỡ cài đặt
+```powershell
+.\Install-App.ps1
+.\Uninstall-App.ps1
 ```

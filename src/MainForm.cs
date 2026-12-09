@@ -1,5 +1,6 @@
 using Microsoft.Win32;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -17,25 +18,47 @@ sealed class MainForm : Form
     readonly StateStore store;
     readonly OptimizerOrchestrator orchestrator;
     readonly bool smoke;
+    readonly bool startInTray;
     readonly CancellationTokenSource shutdown = new();
+    readonly ToolTip toolTip = new() { AutoPopDelay = 8000, InitialDelay = 400, ReshowDelay = 200 };
 
     OptimizerSettings settings;
     WifiAdapter? currentWifi;
     WifiRadioStatus? currentRadio;
-    NicRecommendation[] currentNicRecs = Array.Empty<NicRecommendation>();
+    NicRecommendation[] cachedNicRecs = Array.Empty<NicRecommendation>();
+    Guid? cachedNicAdapterId;
     readonly GearUpMonitor gearUpMonitor = new(new WindowsGearUpProbe());
     System.Windows.Forms.Timer? monitorTimer;
+    WlanNotificationWatcher? wlanWatcher;
     NotificationService? notifier;
     GearUpStatus? latestGearUp;
-    bool busy, closing, forceExit, trayTipShown, polling, userDisabledDuringBoost, lastOptHasError;
+
+    bool startupStarted;
+    bool firstShowHandled;
+    bool busy, closing, forceExit, trayTipShown, polling, lastOptHasError;
+    bool userDisabledDuringSession;
+    bool sawGameOrBoostInSession;
+    DateTimeOffset? idleSinceUtc;
+    int pingPaceCounter;
     int wifiDropStreak;
     bool wifiDropAlerted;
-    NotifyIcon? trayIcon;
-    ToolStripMenuItem? trayToggleItem;
-    ToolStripMenuItem? trayNotifyItem;
+    int modalDepth;
+    bool nextRefreshForceNic;
+    bool wasMinimized;
 
-    readonly Label adminBadge = Theme.Label("", 9, true, Theme.Green);
+    NotifyIcon? trayIcon;
+    ContextMenuStrip? trayMenu;
+    ToolStripMenuItem? trayToggleItem;
+    ToolStripMenuItem? trayPauseThrottleItem;
+    readonly ContextMenuStrip browseMenu = new();
+
+    Icon? dotGreenIcon;
+    Icon? dotRedIcon;
+    int overlayState = -1; // -1 unset, 0 none, 1 active, 2 error
+
+    readonly Label adminBadge = Theme.Label("", 8.5f, true, Theme.Green);
     readonly Button elevateBtn = Theme.Button("Nâng quyền");
+    readonly Button settingsBtn = Theme.Button("⚙");
     readonly Label wifiLine = Theme.Label("Đang kiểm tra Wi-Fi…", 10, true, Theme.Ink);
     readonly Button refreshBtn = Theme.Button("↻");
     readonly Panel dfsBar = new() { Dock = DockStyle.Top, Height = 30, BackColor = Theme.Panel, Visible = false };
@@ -43,14 +66,14 @@ sealed class MainForm : Form
     readonly Button dfsChannelBtn = Theme.Button("Gợi ý kênh");
     readonly Panel gearUpBar = new() { Dock = DockStyle.Top, Height = 28, BackColor = Theme.Panel, Padding = new(0, 4, 0, 0) };
     readonly Label gearUpLine = Theme.Label("● GearUP: Đang kiểm tra…", 9, false, Theme.Muted);
-    readonly Button notifyConfigBtn = Theme.Button("Thông báo: Bật");
+    readonly Button gearUpActionBtn = Theme.Button("Tối ưu ngay", true);
 
     readonly Button heroBtn = Theme.Button("BẬT TỐI ƯU WI-FI CHO GAME", true);
 
     readonly CheckBox chkGameMode = MakeCheck();
     readonly Label lblGameMode = MakeCheckTitle("Wi-Fi Game Mode");
     readonly Label badgeGameMode = Theme.Label("Đang tắt", 9, true, Theme.Muted);
-    readonly Label subGameMode = Theme.Label("Tắt quét nền · Media Streaming · Power Max Perf", 8.5f, false, Theme.Muted);
+    readonly Label subGameMode = Theme.Label("Tắt quét nền · Media Streaming · Power Max Perf · ASPM Off", 8.5f, false, Theme.Muted);
 
     readonly CheckBox chkDriver = MakeCheck();
     readonly Label lblDriver = MakeCheckTitle("Tối ưu Driver Wi-Fi");
@@ -81,16 +104,19 @@ sealed class MainForm : Form
 
     public int SmokeExitCode { get; private set; }
     public int LastIdentityHr { get; private set; } = -1;
+    internal bool IsStartupInitializedForTest => startupStarted;
+    bool IsTrayHidden => !Visible || WindowState == FormWindowState.Minimized;
 
-    public MainForm(StateStore store, bool smoke)
+    public MainForm(StateStore store, bool smoke, bool? startInTray = null)
     {
         this.store = store;
         this.smoke = smoke;
+        this.startInTray = (startInTray ?? Program.StartInTrayRequested) && !smoke;
         settings = store.LoadSettings();
         orchestrator = new(store, new WindowsWifiRuntimeBackend(), new WindowsNicPropertyBackend(),
             new WindowsGameQosBackend(), new WindowsBgThrottleBackend());
 
-        Text = "Wi-Fi Game Optimizer";
+        Text = $"Wi-Fi Game Optimizer {Program.AppVersion}";
         BackColor = Theme.Base;
         ForeColor = Theme.Ink;
         Font = Theme.Font(9.5f);
@@ -106,9 +132,19 @@ sealed class MainForm : Form
         BuildLayout();
         BuildTray();
         WireEvents();
-        SystemEvents.SessionEnding += OnSessionEnding;
+        ApplyToolTips();
+        Theme.ApplyDarkMenu(browseMenu);
 
-        Shown += async (_, _) => await OnStartup();
+        if (!smoke)
+            Program.RequestGracefulExitAction = RequestGracefulExit;
+
+        SystemEvents.SessionEnding += OnSessionEnding;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+        Shown += (_, _) => _ = EnsureStartupInitialized();
+
+        if (this.startInTray && !IsHandleCreated)
+            CreateHandle();
     }
 
     static CheckBox MakeCheck() => new()
@@ -136,20 +172,41 @@ sealed class MainForm : Form
         root.RowStyles.Add(new(SizeType.AutoSize)); // Footer buttons
         root.RowStyles.Add(new(SizeType.Absolute, 42)); // Status line
 
-        // 1. Header
-        var header = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, Margin = new(0, 0, 0, 10) };
+        // 1. Header (508px inner width — compact v1.1 tag + admin badge + elevate + gear settings)
+        var header = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, Margin = new(0, 0, 0, 10) };
         header.ColumnStyles.Add(new(SizeType.Percent, 100));
         header.ColumnStyles.Add(new(SizeType.AutoSize));
         header.ColumnStyles.Add(new(SizeType.AutoSize));
-        var title = Theme.Label("Wi-Fi Game Optimizer", 15.5f, true, Theme.Ink);
-        title.Margin = new(0);
-        adminBadge.Margin = new(8, 8, 8, 0);
-        elevateBtn.Height = 28;
-        elevateBtn.MinimumSize = new(0, 28);
-        elevateBtn.Margin = new(0, 3, 0, 0);
-        header.Controls.Add(title, 0, 0);
+        header.ColumnStyles.Add(new(SizeType.AutoSize));
+
+        var titleGroup = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Left, AutoSize = true, FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false, BackColor = Theme.Base, Margin = Padding.Empty
+        };
+        var title = Theme.Label("Wi-Fi Game Optimizer", 13.5f, true, Theme.Ink);
+        title.Margin = new(0, 1, 0, 0);
+        var verTag = Theme.Label(Program.AppVersion, 8.5f, false, Theme.Muted);
+        verTag.Margin = new(4, 6, 0, 0);
+        titleGroup.Controls.Add(title);
+        titleGroup.Controls.Add(verTag);
+
+        adminBadge.Margin = new(4, 7, 4, 0);
+        elevateBtn.Height = 26;
+        elevateBtn.MinimumSize = new(0, 26);
+        elevateBtn.Font = Theme.Font(8.5f, true);
+        elevateBtn.Padding = new(7, 0, 7, 0);
+        elevateBtn.Margin = new(0, 2, 4, 0);
+        settingsBtn.Height = 26;
+        settingsBtn.MinimumSize = new(28, 26);
+        settingsBtn.Padding = new(5, 0, 5, 0);
+        settingsBtn.Font = Theme.Font(10f, false);
+        settingsBtn.Margin = new(0, 2, 0, 0);
+
+        header.Controls.Add(titleGroup, 0, 0);
         header.Controls.Add(adminBadge, 1, 0);
         header.Controls.Add(elevateBtn, 2, 0);
+        header.Controls.Add(settingsBtn, 3, 0);
         root.Controls.Add(header, 0, 0);
 
         // 2. Wi-Fi Card
@@ -178,18 +235,19 @@ sealed class MainForm : Form
         dfsBar.Controls.Add(dfsHint);
         dfsBar.Controls.Add(dfsChannelBtn);
 
-        notifyConfigBtn.Height = 24;
-        notifyConfigBtn.MinimumSize = new(0, 24);
-        notifyConfigBtn.Font = Theme.Font(8.5f, true);
-        notifyConfigBtn.Padding = new(8, 0, 8, 0);
-        notifyConfigBtn.Margin = new(0);
-        notifyConfigBtn.Dock = DockStyle.Right;
+        gearUpActionBtn.Height = 24;
+        gearUpActionBtn.MinimumSize = new(0, 24);
+        gearUpActionBtn.Font = Theme.Font(8.5f, true);
+        gearUpActionBtn.Padding = new(8, 0, 8, 0);
+        gearUpActionBtn.Margin = new(6, 0, 0, 0);
+        gearUpActionBtn.Dock = DockStyle.Right;
+        gearUpActionBtn.Visible = false;
         gearUpLine.Dock = DockStyle.Fill;
         gearUpLine.AutoEllipsis = true;
         gearUpLine.TextAlign = ContentAlignment.MiddleLeft;
         gearUpLine.Margin = Padding.Empty;
         gearUpBar.Controls.Add(gearUpLine);
-        gearUpBar.Controls.Add(notifyConfigBtn);
+        gearUpBar.Controls.Add(gearUpActionBtn);
 
         wifiCard.Controls.Add(gearUpBar);
         wifiCard.Controls.Add(dfsBar);
@@ -305,6 +363,22 @@ sealed class MainForm : Form
         return card;
     }
 
+    void ApplyToolTips()
+    {
+        toolTip.SetToolTip(settingsBtn, "Cài đặt (Thông báo, Tự động, Khởi động cùng Windows...)");
+        toolTip.SetToolTip(elevateBtn, "Khởi động lại với quyền Quản trị (Administrator) để chỉnh Driver/QoS");
+        toolTip.SetToolTip(refreshBtn, "Làm mới trạng thái Wi-Fi, driver và GearUP ngay");
+        toolTip.SetToolTip(gearUpActionBtn, "Bật tối ưu Wi-Fi ngay khi GearUP đang Boost (không restart card)");
+        toolTip.SetToolTip(heroBtn, "Bật hoặc tắt trọn bộ tối ưu Wi-Fi cho game chỉ với 1 bấm");
+        toolTip.SetToolTip(driverDetailBtn, "Xem chi tiết thông số driver Wi-Fi và khôi phục mặc định");
+        toolTip.SetToolTip(exeBox, "Danh sách tệp .exe game (cách nhau bằng dấu phẩy, vd: wwm.exe, valorant.exe)");
+        toolTip.SetToolTip(browseExeBtn, "Chọn game từ cửa sổ đang chạy hoặc tệp .exe trên máy");
+        toolTip.SetToolTip(dscpCombo, "Mức ưu tiên gói tin WMM/DSCP (khuyến nghị 46 · EF)");
+        toolTip.SetToolTip(editBgBtn, "Chỉnh danh sách ứng dụng nền và mức giới hạn Mb/s");
+        toolTip.SetToolTip(channelGuideBtn, "Quét phổ Wi-Fi xung quanh và gợi ý kênh sạch cho Router");
+        toolTip.SetToolTip(restoreAllBtn, "Khôi phục toàn bộ Driver, QoS DSCP, WLAN và Power Plan về mặc định");
+    }
+
     void WireEvents()
     {
         chkGameMode.Checked = settings.AutoGameMode;
@@ -314,38 +388,86 @@ sealed class MainForm : Form
         exeBox.Text = settings.GameExecutable;
         dscpCombo.SelectedIndex = settings.DscpValue == 34 ? 1 : 0;
 
-        void PersistSettings()
-        {
-            settings = settings with
-            {
-                AutoGameMode = chkGameMode.Checked,
-                AutoDriver = chkDriver.Checked,
-                AutoDscp = chkDscp.Checked,
-                AutoBgThrottle = chkBgThrottle.Checked,
-                GameExecutable = exeBox.Text.Trim(),
-                DscpValue = dscpCombo.SelectedIndex == 1 ? 34 : 46
-            };
-            store.SaveSettings(settings);
-        }
-
-        chkGameMode.CheckedChanged += (_, _) => PersistSettings();
-        chkDriver.CheckedChanged += (_, _) => PersistSettings();
-        chkDscp.CheckedChanged += (_, _) => PersistSettings();
-        chkBgThrottle.CheckedChanged += (_, _) => PersistSettings();
-        dscpCombo.SelectionChangeCommitted += (_, _) => PersistSettings();
-        exeBox.Leave += (_, _) => PersistSettings();
+        chkGameMode.CheckedChanged += (_, _) => PersistMainSettings();
+        chkDriver.CheckedChanged += (_, _) => PersistMainSettings();
+        chkDscp.CheckedChanged += (_, _) => PersistMainSettings();
+        chkBgThrottle.CheckedChanged += (_, _) => PersistMainSettings();
+        dscpCombo.SelectionChangeCommitted += (_, _) => PersistMainSettings();
+        exeBox.Leave += (_, _) => PersistMainSettings();
 
         elevateBtn.Click += (_, _) => RelaunchAsAdmin();
+        settingsBtn.Click += (_, _) => OpenSettingsDialog();
         refreshBtn.Click += (_, _) => _ = PollMonitorTick(forceRefresh: true);
         dfsChannelBtn.Click += (_, _) => OpenChannelDialog();
         channelGuideBtn.Click += (_, _) => OpenChannelDialog();
         driverDetailBtn.Click += (_, _) => OpenDriverDialog();
-        browseExeBtn.Click += (_, _) => PickGameExe(PersistSettings);
+        browseExeBtn.Click += (_, _) => ShowBrowseExeMenu();
         editBgBtn.Click += (_, _) => EditBgApps();
-        notifyConfigBtn.Click += (_, _) => EditNotificationSettings();
+        gearUpActionBtn.Click += async (_, _) => await RunBusy(() => ToggleOptimization(false));
 
         heroBtn.Click += async (_, _) => await RunBusy(() => ToggleOptimization(false));
         restoreAllBtn.Click += async (_, _) => await RunBusy(ConfirmAndRestoreAll);
+    }
+
+    void PersistMainSettings()
+    {
+        settings = settings with
+        {
+            AutoGameMode = chkGameMode.Checked,
+            AutoDriver = chkDriver.Checked,
+            AutoDscp = chkDscp.Checked,
+            AutoBgThrottle = chkBgThrottle.Checked,
+            GameExecutable = exeBox.Text.Trim(),
+            DscpValue = dscpCombo.SelectedIndex == 1 ? 34 : 46
+        };
+        store.SaveSettings(settings);
+    }
+
+    protected override void SetVisibleCore(bool value)
+    {
+        if (!firstShowHandled && startInTray)
+        {
+            firstShowHandled = true;
+            if (!IsHandleCreated) CreateHandle();
+            base.SetVisibleCore(false);
+            return;
+        }
+        firstShowHandled = true;
+        base.SetVisibleCore(value);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Theme.ApplyDarkTitleBar(Handle);
+        LastIdentityHr = TaskbarIdentity.ApplyWindowIdentity(Handle, ResolveExePath());
+        overlayState = -1;
+        UpdateTaskbarOverlay();
+        if (!startupStarted && !closing)
+            BeginInvoke(() => _ = EnsureStartupInitialized());
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (WindowState == FormWindowState.Minimized)
+        {
+            wasMinimized = true;
+            return;
+        }
+        if (wasMinimized && Visible)
+        {
+            wasMinimized = false;
+            if (startupStarted && !closing)
+                RefreshState(forceNicRead: false);
+        }
+    }
+
+    async Task EnsureStartupInitialized()
+    {
+        if (startupStarted || closing || IsDisposed) return;
+        startupStarted = true;
+        await OnStartup();
     }
 
     async Task OnStartup()
@@ -357,8 +479,16 @@ sealed class MainForm : Form
             if (WifiInfo.IsAdmin)
                 await orchestrator.Qos.SyncActiveState();
 
-            latestGearUp = await Task.Run(() => gearUpMonitor.Poll(settings.GameExecutable));
-            RefreshState();
+            latestGearUp = await Task.Run(() => gearUpMonitor.Poll(settings.GameExecutable, pingGateway: true));
+            if (closing || IsDisposed) return;
+
+            if (!IsTrayHidden || smoke)
+                RefreshState(forceNicRead: true);
+            else
+            {
+                currentWifi = WifiInfo.FindWifi();
+                UpdateTrayAndTaskbarStatus();
+            }
 
             if (smoke)
             {
@@ -376,18 +506,29 @@ sealed class MainForm : Form
                 return;
             }
 
-            if (latestGearUp.State == GearUpState.Boosting &&
-                !orchestrator.IsSessionActive &&
-                settings.AutoOptimizeOnGearUp &&
+            wlanWatcher = new WlanNotificationWatcher(() =>
+            {
+                if (closing || IsDisposed) return;
+                try { BeginInvoke(() => _ = HandleResumeOrWlanChangeAsync()); }
+                catch { }
+            });
+
+            bool wantBoostAuto = settings.AutoOptimizeOnGearUp && latestGearUp.State == GearUpState.Boosting;
+            bool wantGameAuto = settings.AutoOptimizeOnGame && latestGearUp.GameRunning;
+            if (!orchestrator.IsSessionActive &&
+                (wantBoostAuto || wantGameAuto) &&
                 WifiInfo.IsAdmin &&
                 currentWifi != null)
             {
-                await RunBusy(() => ToggleOptimization(fromAutoGearUp: true));
+                await RunBusy(() => ToggleOptimization(fromAuto: true));
             }
             else if (latestGearUp.State == GearUpState.ConnectionError)
             {
                 notifier?.Notify("gearup_err", "Cảnh báo GearUP / Kết nối", latestGearUp.Detail, ToolTipIcon.Error, 20);
             }
+
+            if (orchestrator.IsSessionActive && (latestGearUp.GameRunning || latestGearUp.State == GearUpState.Boosting))
+                sawGameOrBoostInSession = true;
 
             monitorTimer = new System.Windows.Forms.Timer { Interval = 3500 };
             monitorTimer.Tick += async (_, _) => await PollMonitorTick();
@@ -399,14 +540,16 @@ sealed class MainForm : Form
             if (smoke)
             {
                 SmokeExitCode = 1;
-                File.AppendAllText(Path.Combine(store.Root, "error.log"), $"[{DateTimeOffset.Now:O}] {ex}{Environment.NewLine}");
+                Program.AppendErrorLog(store.Root, ex);
                 Close();
             }
         }
     }
 
-    void RefreshState()
+    void RefreshState(bool forceNicRead = false)
     {
+        if (IsDisposed || closing) return;
+
         bool admin = WifiInfo.IsAdmin;
         adminBadge.Text = admin ? "● Admin" : "● Cần quyền Admin";
         adminBadge.ForeColor = admin ? Theme.Green : Theme.Amber;
@@ -424,17 +567,22 @@ sealed class MainForm : Form
             wifiLine.Text = $"{phy} · {band} · {ch} · {rssi} · {spd}";
             dfsBar.Visible = currentRadio.IsDfs;
 
-            var props = orchestrator.NicTuner.Read(currentWifi.Id);
-            currentNicRecs = WifiAdapterTuner.Recommend(props);
-            int need = currentNicRecs.Count(x => !x.AlreadyOptimal);
-            badgeDriver.Text = currentNicRecs.Length == 0 ? "Không hỗ trợ" : need == 0 ? $"Đã tối ưu ({currentNicRecs.Length}/{currentNicRecs.Length})" : $"Cần chỉnh ({need} mục)";
-            badgeDriver.ForeColor = need == 0 && currentNicRecs.Length > 0 ? Theme.Green : Theme.Amber;
+            if (forceNicRead || cachedNicAdapterId != currentWifi.Id)
+            {
+                var props = orchestrator.NicTuner.Read(currentWifi.Id);
+                cachedNicRecs = WifiAdapterTuner.Recommend(props);
+                cachedNicAdapterId = currentWifi.Id;
+            }
+            int need = cachedNicRecs.Count(x => !x.AlreadyOptimal);
+            badgeDriver.Text = cachedNicRecs.Length == 0 ? "Không hỗ trợ" : need == 0 ? $"Đã tối ưu ({cachedNicRecs.Length}/{cachedNicRecs.Length})" : $"Cần chỉnh ({need} mục)";
+            badgeDriver.ForeColor = need == 0 && cachedNicRecs.Length > 0 ? Theme.Green : Theme.Amber;
             subDriver.Text = currentWifi.Description;
         }
         else
         {
             currentRadio = null;
-            currentNicRecs = Array.Empty<NicRecommendation>();
+            cachedNicAdapterId = null;
+            cachedNicRecs = Array.Empty<NicRecommendation>();
             wifiLine.Text = "Chưa thấy kết nối Wi-Fi đang hoạt động.";
             dfsBar.Visible = false;
             badgeDriver.Text = "—";
@@ -453,16 +601,18 @@ sealed class MainForm : Form
         badgeDscp.ForeColor = qosCur?.Active == true ? Theme.Green : Theme.Muted;
 
         bool thActive = orchestrator.Throttle.Current?.Active == true;
-        badgeBgThrottle.Text = thActive ? $"Giới hạn {settings.ThrottleMbps} Mb/s" : "Tắt";
-        badgeBgThrottle.ForeColor = thActive ? Theme.Green : Theme.Muted;
+        badgeBgThrottle.Text = orchestrator.IsThrottlePaused
+            ? "Đang tạm tắt"
+            : thActive ? $"Giới hạn {settings.ThrottleMbps} Mb/s" : "Tắt";
+        badgeBgThrottle.ForeColor = orchestrator.IsThrottlePaused
+            ? Theme.Amber
+            : thActive ? Theme.Green : Theme.Muted;
         lblBgThrottle.Text = $"Giới hạn tải nền ({settings.ThrottleMbps} Mb/s)";
         subBgThrottle.Text = settings.ThrottleApps;
 
         bool active = orchestrator.IsSessionActive;
         heroBtn.Text = active ? "ĐANG TỐI ƯU · BẤM ĐỂ TẮT & KHÔI PHỤC" : "BẬT TỐI ƯU WI-FI CHO GAME";
-        if (trayToggleItem != null)
-            trayToggleItem.Text = active ? "Tắt tối ưu & Khôi phục" : "Bật tối ưu Wi-Fi ngay";
-        UpdateMonitorUi();
+        UpdateTrayAndTaskbarStatus();
 
         bool canAct = !busy && !closing;
         heroBtn.Enabled = canAct && currentWifi != null;
@@ -470,7 +620,8 @@ sealed class MainForm : Form
         restoreAllBtn.Enabled = canAct && (active || orchestrator.NicTuner.Backup != null || orchestrator.Qos.Current != null);
         channelGuideBtn.Enabled = canAct && currentWifi != null;
         dfsChannelBtn.Enabled = canAct && currentWifi != null;
-        driverDetailBtn.Enabled = canAct && currentNicRecs.Length > 0;
+        driverDetailBtn.Enabled = canAct && cachedNicRecs.Length > 0;
+        gearUpActionBtn.Enabled = canAct && currentWifi != null;
 
         bool canEditOpts = canAct && !active;
         Color titleColor = canEditOpts ? Theme.Ink : Theme.Muted;
@@ -487,57 +638,147 @@ sealed class MainForm : Form
         editBgBtn.Enabled = canEditOpts;
     }
 
+    void UpdateTrayAndTaskbarStatus()
+    {
+        bool active = orchestrator.IsSessionActive;
+        var st = latestGearUp;
+
+        if (trayToggleItem != null)
+            trayToggleItem.Text = active ? "Tắt tối ưu & Khôi phục" : "Bật tối ưu Wi-Fi ngay";
+        if (trayPauseThrottleItem != null)
+        {
+            trayPauseThrottleItem.Enabled = active && !busy && !closing;
+            trayPauseThrottleItem.Checked = orchestrator.IsThrottlePaused;
+        }
+
+        if (!IsTrayHidden || smoke)
+        {
+            if (st == null)
+            {
+                gearUpLine.Text = "● GearUP: Đang kiểm tra…";
+                gearUpLine.ForeColor = Theme.Muted;
+            }
+            else
+            {
+                gearUpLine.Text = "● GearUP: " + st.ShortText;
+                gearUpLine.ForeColor = st.State switch
+                {
+                    GearUpState.Boosting => st.LocalWifiLag ? Theme.Amber : Theme.Green,
+                    GearUpState.ConnectionError => Theme.Rose,
+                    GearUpState.Idle => Theme.Accent,
+                    _ => Theme.Muted
+                };
+            }
+            gearUpActionBtn.Visible = st?.State == GearUpState.Boosting && !active;
+        }
+
+        bool hasError = lastOptHasError || st?.State == GearUpState.ConnectionError || (active && wifiDropAlerted);
+        TrayHealth health = hasError ? TrayHealth.WarningError : active ? TrayHealth.ActiveOk : TrayHealth.Idle;
+        string tooltip = st?.State == GearUpState.ConnectionError
+            ? "Wi-Fi Optimizer · Lỗi GearUP/Mạng"
+            : active && st?.LocalWifiLag == true
+                ? "Wi-Fi Optimizer · Wi-Fi nội bộ lag"
+                : active && st?.State == GearUpState.Boosting
+                    ? "Wi-Fi Optimizer · Đang tối ưu + GearUP Boost"
+                    : active
+                        ? "Wi-Fi Optimizer · Đang tối ưu"
+                        : "Wi-Fi Game Optimizer";
+        notifier?.SetTrayHealth(health, tooltip);
+        UpdateTaskbarOverlay();
+    }
+
+    void UpdateTaskbarOverlay()
+    {
+        if (smoke || IsDisposed || closing || !IsHandleCreated) return;
+        bool active = orchestrator.IsSessionActive;
+        var st = latestGearUp;
+        bool hasError = lastOptHasError || st?.State == GearUpState.ConnectionError || (active && wifiDropAlerted);
+        int desired = hasError ? 2 : active ? 1 : 0;
+        if (desired == overlayState) return;
+        overlayState = desired;
+
+        if (desired == 2)
+        {
+            dotRedIcon ??= TaskbarIdentity.CreateStatusDotIcon(Theme.Rose);
+            TaskbarIdentity.SetOverlayIcon(Handle, dotRedIcon, "Lỗi kết nối hoặc GearUP");
+        }
+        else if (desired == 1)
+        {
+            dotGreenIcon ??= TaskbarIdentity.CreateStatusDotIcon(Theme.Green);
+            TaskbarIdentity.SetOverlayIcon(Handle, dotGreenIcon, "Đang bật tối ưu Wi-Fi");
+        }
+        else
+        {
+            TaskbarIdentity.SetOverlayIcon(Handle, null, string.Empty);
+        }
+    }
+
     async Task RunBusy(Func<Task> action)
     {
         if (busy || closing) return;
         busy = true;
-        RefreshState();
+        if (!IsTrayHidden) RefreshState();
+        else UpdateTrayAndTaskbarStatus();
         try { await action(); }
         catch (OperationCanceledException) when (closing) { }
         catch (Exception ex) { SetStatus("Lỗi: " + ex.Message, StatusTone.Error); }
         finally
         {
+            bool forceNic = nextRefreshForceNic;
+            nextRefreshForceNic = false;
             busy = false;
-            RefreshState();
+            if (!IsTrayHidden) RefreshState(forceNic);
+            else UpdateTrayAndTaskbarStatus();
         }
     }
 
-    async Task ToggleOptimization(bool fromAutoGearUp = false)
+    async Task ToggleOptimization(bool fromAuto = false)
     {
         if (orchestrator.IsSessionActive)
         {
-            if (latestGearUp?.State == GearUpState.Boosting) userDisabledDuringBoost = true;
+            if (latestGearUp?.State == GearUpState.Boosting || latestGearUp?.GameRunning == true)
+                userDisabledDuringSession = true;
+            sawGameOrBoostInSession = false;
+            idleSinceUtc = null;
             lastOptHasError = false;
             string msg = await orchestrator.DisableSession(p => SetStatus(p, StatusTone.Neutral));
             SetStatus(msg, StatusTone.Neutral);
             notifier?.Notify("opt_off", "Đã tắt tối ưu Wi-Fi", msg, ToolTipIcon.Info, 10);
             return;
         }
+
+        currentWifi ??= WifiInfo.FindWifi();
         if (currentWifi == null) throw new InvalidOperationException("Chưa thấy kết nối Wi-Fi.");
         if (!WifiInfo.IsAdmin) throw new InvalidOperationException("Hãy bấm 'Nâng quyền' ở góc trên để chạy với quyền Quản trị.");
 
-        userDisabledDuringBoost = false;
-        settings = settings with
-        {
-            AutoGameMode = chkGameMode.Checked,
-            AutoDriver = chkDriver.Checked,
-            AutoDscp = chkDscp.Checked,
-            AutoBgThrottle = chkBgThrottle.Checked,
-            GameExecutable = exeBox.Text.Trim(),
-            DscpValue = dscpCombo.SelectedIndex == 1 ? 34 : 46
-        };
-        store.SaveSettings(settings);
+        userDisabledDuringSession = false;
+        sawGameOrBoostInSession = latestGearUp?.State == GearUpState.Boosting || latestGearUp?.GameRunning == true;
+        idleSinceUtc = null;
+        PersistMainSettings();
 
-        var result = await orchestrator.EnableAll(currentWifi, settings, p => SetStatus(p, StatusTone.Neutral));
+        bool allowAdapterRestart = !fromAuto &&
+            latestGearUp?.State != GearUpState.Boosting &&
+            latestGearUp?.GameRunning != true;
+        nextRefreshForceNic = allowAdapterRestart;
+
+        var result = await orchestrator.EnableAll(
+            currentWifi,
+            settings,
+            p => SetStatus(p, StatusTone.Neutral),
+            allowAdapterRestart: allowAdapterRestart);
+
         lastOptHasError = result.HasErrors;
         SetStatus(result.Summary, result.HasErrors ? StatusTone.Error : StatusTone.Success);
         if (result.HasErrors)
         {
             notifier?.Notify("opt_err", "Lỗi tối ưu mạng", result.Summary, ToolTipIcon.Error, 15);
         }
-        else if (fromAutoGearUp)
+        else if (fromAuto)
         {
-            notifier?.Notify("opt_gearup", "GearUP đang Boost — đã tự tối ưu Wi-Fi!", result.Summary, ToolTipIcon.Info, 15);
+            string title = latestGearUp?.State == GearUpState.Boosting
+                ? "GearUP đang Boost — đã tự tối ưu Wi-Fi!"
+                : "Đã phát hiện Game — tự tối ưu Wi-Fi!";
+            notifier?.Notify("opt_auto", title, result.Summary, ToolTipIcon.Info, 15);
         }
         else
         {
@@ -545,57 +786,42 @@ sealed class MainForm : Form
         }
     }
 
+    async Task AutoDisableSessionAsync(int delaySec)
+    {
+        if (!orchestrator.IsSessionActive) return;
+        lastOptHasError = false;
+        string msg = await orchestrator.DisableSession(p => SetStatus(p, StatusTone.Neutral));
+        SetStatus("Tự tắt khi nghỉ game: " + msg, StatusTone.Neutral);
+        notifier?.Notify("auto_off", "Đã tự tắt tối ưu Wi-Fi",
+            $"Game & GearUP đã dừng {delaySec}s — đã khôi phục trạng thái phiên.", ToolTipIcon.Info, 15);
+    }
+
     async Task ConfirmAndRestoreAll()
     {
-        if (MessageBox.Show(this,
-            "Khôi phục toàn bộ Driver Wi-Fi, DSCP QoS, Power Plan và WLAN về mặc định ban đầu?",
-            "Khôi phục mặc định", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-            return;
+        modalDepth++;
+        DialogResult answer;
+        try
+        {
+            answer = MessageBox.Show(this,
+                "Khôi phục toàn bộ Driver Wi-Fi, DSCP QoS, Power Plan và WLAN về mặc định ban đầu?",
+                "Khôi phục mặc định", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        }
+        finally { modalDepth--; }
+
+        if (answer != DialogResult.Yes) return;
         if (!WifiInfo.IsAdmin && (orchestrator.NicTuner.Backup != null || orchestrator.Qos.Current != null || orchestrator.Throttle.Current != null))
             throw new InvalidOperationException("Cần quyền Quản trị để gỡ Driver/QoS. Hãy bấm 'Nâng quyền' ở góc trên.");
 
-        if (latestGearUp?.State == GearUpState.Boosting) userDisabledDuringBoost = true;
+        if (latestGearUp?.State == GearUpState.Boosting || latestGearUp?.GameRunning == true)
+            userDisabledDuringSession = true;
+        sawGameOrBoostInSession = false;
+        idleSinceUtc = null;
         lastOptHasError = false;
+        nextRefreshForceNic = true;
+
         string msg = await orchestrator.RestoreAllDefaults(p => SetStatus(p, StatusTone.Neutral));
         SetStatus(msg, StatusTone.Neutral);
         notifier?.Notify("opt_restore", "Đã khôi phục tất cả mặc định", msg, ToolTipIcon.Info, 10);
-    }
-
-    void UpdateMonitorUi()
-    {
-        notifyConfigBtn.Text = settings.EnableNotifications ? "Thông báo: Bật" : "Thông báo: Tắt";
-        if (trayNotifyItem != null)
-            trayNotifyItem.Text = settings.EnableNotifications ? "Thông báo: Đang bật" : "Thông báo: Đang tắt";
-
-        var st = latestGearUp;
-        if (st == null)
-        {
-            gearUpLine.Text = "● GearUP: Đang kiểm tra…";
-            gearUpLine.ForeColor = Theme.Muted;
-        }
-        else
-        {
-            gearUpLine.Text = "● GearUP: " + st.ShortText;
-            gearUpLine.ForeColor = st.State switch
-            {
-                GearUpState.Boosting => Theme.Green,
-                GearUpState.ConnectionError => Theme.Rose,
-                GearUpState.Idle => Theme.Accent,
-                _ => Theme.Muted
-            };
-        }
-
-        bool active = orchestrator.IsSessionActive;
-        bool hasError = lastOptHasError || st?.State == GearUpState.ConnectionError || (active && wifiDropAlerted);
-        TrayHealth health = hasError ? TrayHealth.WarningError : active ? TrayHealth.ActiveOk : TrayHealth.Idle;
-        string tooltip = st?.State == GearUpState.ConnectionError
-            ? "Wi-Fi Optimizer · Lỗi GearUP/Mạng"
-            : active && st?.State == GearUpState.Boosting
-                ? "Wi-Fi Optimizer · Đang tối ưu + GearUP Boost"
-                : active
-                    ? "Wi-Fi Optimizer · Đang tối ưu"
-                    : "Wi-Fi Game Optimizer";
-        notifier?.SetTrayHealth(health, tooltip);
     }
 
     async Task PollMonitorTick(bool forceRefresh = false)
@@ -605,8 +831,13 @@ sealed class MainForm : Form
         try
         {
             var prev = latestGearUp;
-            var st = await Task.Run(() => gearUpMonitor.Poll(settings.GameExecutable), shutdown.Token);
-            if (closing) return;
+            bool needPingNow = forceRefresh ||
+                prev?.State == GearUpState.Boosting ||
+                prev?.GameRunning == true ||
+                (pingPaceCounter++ % 4 == 0);
+
+            var st = await Task.Run(() => gearUpMonitor.Poll(settings.GameExecutable, needPingNow), shutdown.Token);
+            if (closing || IsDisposed) return;
             latestGearUp = st;
 
             if (orchestrator.IsSessionActive)
@@ -653,108 +884,376 @@ sealed class MainForm : Form
                 }
                 else if (prev?.State != GearUpState.Boosting)
                 {
-                    if (!orchestrator.IsSessionActive && !busy && !userDisabledDuringBoost)
-                    {
-                        if (settings.AutoOptimizeOnGearUp && WifiInfo.IsAdmin && currentWifi != null)
-                        {
-                            await RunBusy(() => ToggleOptimization(fromAutoGearUp: true));
-                        }
-                        else
-                        {
-                            notifier?.Notify("gearup_remind", "GearUP đang bật Boost",
-                                "Bấm vào đây để mở Wi-Fi Game Optimizer và bật tối ưu Wi-Fi ngay!", ToolTipIcon.Info, 30);
-                        }
-                    }
-                    else if (orchestrator.IsSessionActive)
+                    if (orchestrator.IsSessionActive)
                     {
                         notifier?.Notify("combo_ok", "Combo tối ưu sẵn sàng",
                             "Wi-Fi đã tối ưu + GearUP đang Boost ổn định.", ToolTipIcon.Info, 20);
                     }
+                    else if (!settings.AutoOptimizeOnGearUp && !userDisabledDuringSession && modalDepth == 0)
+                    {
+                        notifier?.Notify("gearup_remind", "GearUP đang bật Boost",
+                            "Bấm vào đây để bật tối ưu Wi-Fi ngay!", ToolTipIcon.Info, 30,
+                            () => BeginInvoke(() => _ = RunBusy(() => ToggleOptimization(false))));
+                    }
                 }
             }
-            else if (st.State == GearUpState.Idle && prev?.State == GearUpState.Boosting)
+            else if ((st.State == GearUpState.Idle || st.State == GearUpState.NotRunning) && prev?.State == GearUpState.Boosting)
             {
-                userDisabledDuringBoost = false;
-                notifier?.Notify("gearup_stop", "GearUP đã dừng Boost",
-                    "Phiên Boost của GearUP vừa kết thúc.", ToolTipIcon.Info, 15);
-            }
-            else if (st.State == GearUpState.NotRunning && prev?.State == GearUpState.Boosting)
-            {
-                userDisabledDuringBoost = false;
+                if (st.State == GearUpState.Idle)
+                {
+                    notifier?.Notify("gearup_stop", "GearUP đã dừng Boost",
+                        "Phiên Boost của GearUP vừa kết thúc.", ToolTipIcon.Info, 15);
+                }
             }
 
-            if (forceRefresh || !busy) RefreshState();
-            else UpdateMonitorUi();
+            if (st.LocalWifiLag && st.StateChanged)
+            {
+                SetStatus(st.Detail, StatusTone.Neutral);
+                notifier?.Notify("wifi_lag", "Wi-Fi nội bộ lag", st.Detail, ToolTipIcon.Warning, 30);
+            }
+
+            // Clear userDisabledDuringSession only when BOTH Game and GearUP Boost have stopped.
+            if (!st.GameRunning && st.State != GearUpState.Boosting)
+                userDisabledDuringSession = false;
+
+            if (modalDepth == 0 && !busy && !closing)
+            {
+                currentWifi ??= WifiInfo.FindWifi();
+                bool triggerBoost = settings.AutoOptimizeOnGearUp && st.State == GearUpState.Boosting;
+                bool triggerGame = settings.AutoOptimizeOnGame && st.GameRunning;
+
+                if (!orchestrator.IsSessionActive && !userDisabledDuringSession && (triggerBoost || triggerGame))
+                {
+                    if (WifiInfo.IsAdmin && currentWifi != null)
+                    {
+                        await RunBusy(() => ToggleOptimization(fromAuto: true));
+                    }
+                    else if (triggerBoost && prev?.State != GearUpState.Boosting)
+                    {
+                        notifier?.Notify("gearup_remind", "GearUP đang bật Boost",
+                            "Bấm vào đây để bật tối ưu Wi-Fi ngay!", ToolTipIcon.Info, 30,
+                            () => BeginInvoke(() => _ = RunBusy(() => ToggleOptimization(false))));
+                    }
+                }
+                else if (orchestrator.IsSessionActive)
+                {
+                    if (st.GameRunning || st.State == GearUpState.Boosting)
+                    {
+                        sawGameOrBoostInSession = true;
+                        idleSinceUtc = null;
+                    }
+                    else if (settings.AutoOffWhenIdle && sawGameOrBoostInSession)
+                    {
+                        idleSinceUtc ??= DateTimeOffset.UtcNow;
+                        int delay = Math.Clamp(settings.AutoOffDelaySeconds, 15, 300);
+                        if ((DateTimeOffset.UtcNow - idleSinceUtc.Value).TotalSeconds >= delay)
+                        {
+                            sawGameOrBoostInSession = false;
+                            idleSinceUtc = null;
+                            await RunBusy(() => AutoDisableSessionAsync(delay));
+                        }
+                    }
+                }
+                else
+                {
+                    sawGameOrBoostInSession = false;
+                    idleSinceUtc = null;
+                }
+            }
+
+            if (forceRefresh || (!IsTrayHidden && !busy))
+                RefreshState(forceNicRead: false);
+            else
+                UpdateTrayAndTaskbarStatus();
         }
         catch (OperationCanceledException) { }
         catch { }
         finally { polling = false; }
     }
 
-    void EditNotificationSettings()
+    void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode != PowerModes.Resume || closing || IsDisposed) return;
+        try { BeginInvoke(() => _ = HandleResumeOrWlanChangeAsync()); }
+        catch { }
+    }
+
+    async Task HandleResumeOrWlanChangeAsync()
+    {
+        if (closing || IsDisposed) return;
+        try
+        {
+            var wifi = await Task.Run(WifiInfo.FindWifi);
+            if (closing || IsDisposed) return;
+            currentWifi = wifi;
+
+            if (orchestrator.IsSessionActive && wifi != null)
+            {
+                string? note = await Task.Run(() => orchestrator.GameMode.EnsureApplied(wifi));
+                if (!string.IsNullOrEmpty(note))
+                    SetStatus(note, StatusTone.Neutral);
+            }
+
+            if (!IsTrayHidden) RefreshState(forceNicRead: false);
+            else UpdateTrayAndTaskbarStatus();
+        }
+        catch { }
+    }
+
+    void OpenSettingsDialog()
     {
         using var dlg = new Form
         {
-            Text = "Cài đặt Thông báo & GearUP", Size = new(470, 235), StartPosition = FormStartPosition.CenterParent,
-            BackColor = Theme.Base, ForeColor = Theme.Ink, FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false, MinimizeBox = false, Font = Theme.Font(9.5f), Padding = new(16)
+            Text = "Cài đặt · Wi-Fi Game Optimizer",
+            Size = new(495, 425),
+            StartPosition = FormStartPosition.CenterParent,
+            BackColor = Theme.Base,
+            ForeColor = Theme.Ink,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            Font = Theme.Font(9.5f),
+            Padding = new(16)
         };
+        dlg.HandleCreated += (_, _) => Theme.ApplyDarkTitleBar(dlg.Handle);
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 10, BackColor = Theme.Base
+        };
+        layout.ColumnStyles.Add(new(SizeType.Percent, 100));
+
+        var notifyRow = new FlowLayoutPanel
+        {
+            AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false,
+            Margin = new(0, 0, 0, 8), BackColor = Theme.Base
+        };
+        var lblNotify = Theme.Label("Chế độ thông báo:", 9.5f, true);
+        lblNotify.Margin = new(0, 4, 8, 0);
+        var notifyCombo = new ComboBox
+        {
+            Width = 200, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Theme.Side,
+            ForeColor = Theme.Ink, Font = Theme.Font(9.5f), FlatStyle = FlatStyle.Flat
+        };
+        notifyCombo.Items.AddRange(new object[] { "Tất cả", "Chỉ lỗi / cảnh báo", "Tắt hoàn toàn" });
+        notifyCombo.SelectedIndex = settings.NotifyMode switch
+        {
+            NotificationMode.ErrorsOnly => 1,
+            NotificationMode.Off => 2,
+            _ => 0
+        };
+        notifyRow.Controls.Add(lblNotify);
+        notifyRow.Controls.Add(notifyCombo);
+        layout.Controls.Add(notifyRow);
+
         CheckBox MakeOpt(string label, bool val) => new()
         {
             Text = label, Checked = val, AutoSize = true, ForeColor = Theme.Ink,
-            Font = Theme.Font(9.5f), UseMnemonic = false, Cursor = Cursors.Hand, Margin = new(0, 0, 0, 10)
+            Font = Theme.Font(9.5f), UseMnemonic = false, Cursor = Cursors.Hand, Margin = new(0, 0, 0, 8)
         };
-        var cNotify = MakeOpt("Hiện thông báo góc màn hình (Tối ưu xong, GearUP, Lỗi mạng)", settings.EnableNotifications);
-        var cAutoBoost = MakeOpt("Tự bật Tối ưu Wi-Fi khi GearUP bắt đầu Boost", settings.AutoOptimizeOnGearUp);
+
+        var cFullscreenSound = MakeOpt("Phát âm báo nhẹ khi đang chơi Fullscreen (không pop-up)", settings.SoundAlertInFullscreen);
+        var cAutoGame = MakeOpt("Tự bật tối ưu khi phát hiện Game đang chạy", settings.AutoOptimizeOnGame);
+        var cAutoBoost = MakeOpt("Tự bật tối ưu khi GearUP bắt đầu Boost (không restart card)", settings.AutoOptimizeOnGearUp);
         var cDscpGearUp = MakeOpt("Ưu tiên DSCP 46 cho cả gearup_booster.exe", settings.AutoDscpGearUp);
+        var cBlockDownloads = MakeOpt("Chặn tải nền Windows trong phiên chơi (Metered + BITS)", settings.BlockBackgroundDownloadsInSession);
+
+        var autoOffRow = new FlowLayoutPanel
+        {
+            AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false,
+            Margin = new(0, 0, 0, 8), BackColor = Theme.Base
+        };
+        var cAutoOff = MakeOpt("Tự tắt tối ưu khi Game & GearUP dừng sau:", settings.AutoOffWhenIdle);
+        cAutoOff.Margin = new(0, 3, 6, 0);
+        var numDelay = new NumericUpDown
+        {
+            Minimum = 15, Maximum = 300,
+            Value = Math.Clamp(settings.AutoOffDelaySeconds, 15, 300),
+            Width = 62, BackColor = Theme.Side, ForeColor = Theme.Ink,
+            Font = Theme.Font(9.5f), BorderStyle = BorderStyle.FixedSingle,
+            Margin = new(0, 0, 4, 0)
+        };
+        var lblSec = Theme.Label("giây", 9.5f, false, Theme.Muted);
+        lblSec.Margin = new(0, 4, 0, 0);
+        autoOffRow.Controls.AddRange(new Control[] { cAutoOff, numDelay, lblSec });
+
+        var cTrayAlways = MakeOpt("Bấm nút X luôn thu nhỏ xuống khay hệ thống", settings.MinimizeToTrayAlways);
+        bool actualStartup = StartupTaskHelper.IsStartupTaskEnabled();
+        var cStartWindows = MakeOpt("Khởi động cùng Windows vào khay (--tray, 0 UAC)", actualStartup || settings.StartWithWindows);
+
+        layout.Controls.Add(cFullscreenSound);
+        layout.Controls.Add(cAutoGame);
+        layout.Controls.Add(cAutoBoost);
+        layout.Controls.Add(cDscpGearUp);
+        layout.Controls.Add(cBlockDownloads);
+        layout.Controls.Add(autoOffRow);
+        layout.Controls.Add(cTrayAlways);
+        layout.Controls.Add(cStartWindows);
+
         var save = Theme.Button("Lưu", true);
         var cancel = Theme.Button("Hủy");
         save.DialogResult = DialogResult.OK;
         cancel.DialogResult = DialogResult.Cancel;
+        var btns = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Bottom, Margin = new(0, 8, 0, 0) };
+        btns.Controls.AddRange(new Control[] { cancel, save });
 
-        var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false };
-        layout.Controls.AddRange(new Control[] { cNotify, cAutoBoost, cDscpGearUp });
-        var btns = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Margin = new(0, 8, 0, 0) };
-        btns.Controls.AddRange(new Control[] { save, cancel });
-        layout.Controls.Add(btns);
         dlg.Controls.Add(layout);
+        dlg.Controls.Add(btns);
         dlg.AcceptButton = save;
         dlg.CancelButton = cancel;
 
-        if (dlg.ShowDialog(this) == DialogResult.OK)
+        modalDepth++;
+        DialogResult result;
+        try { result = dlg.ShowDialog(this); }
+        finally { modalDepth--; }
+
+        if (result != DialogResult.OK) return;
+
+        bool startWin = cStartWindows.Checked;
+        if (startWin != actualStartup)
         {
-            settings = settings with
+            var (ok, err) = StartupTaskHelper.SetStartupTask(startWin, ResolveExePath());
+            if (!ok)
             {
-                EnableNotifications = cNotify.Checked,
-                AutoOptimizeOnGearUp = cAutoBoost.Checked,
-                AutoDscpGearUp = cDscpGearUp.Checked
-            };
-            store.SaveSettings(settings);
-            RefreshState();
+                MessageBox.Show(this,
+                    $"Không thể {(startWin ? "bật" : "tắt")} khởi động cùng Windows:\n{err}\n\nHãy bấm 'Nâng quyền' (Run as Administrator) rồi thử lại.",
+                    "Khởi động cùng Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                startWin = actualStartup;
+            }
         }
+
+        var nextMode = notifyCombo.SelectedIndex switch
+        {
+            1 => NotificationMode.ErrorsOnly,
+            2 => NotificationMode.Off,
+            _ => NotificationMode.All
+        };
+
+        settings = settings with
+        {
+            NotifyMode = nextMode,
+            EnableNotifications = nextMode != NotificationMode.Off,
+            SoundAlertInFullscreen = cFullscreenSound.Checked,
+            AutoOptimizeOnGame = cAutoGame.Checked,
+            AutoOptimizeOnGearUp = cAutoBoost.Checked,
+            AutoDscpGearUp = cDscpGearUp.Checked,
+            BlockBackgroundDownloadsInSession = cBlockDownloads.Checked,
+            AutoOffWhenIdle = cAutoOff.Checked,
+            AutoOffDelaySeconds = (int)numDelay.Value,
+            MinimizeToTrayAlways = cTrayAlways.Checked,
+            StartWithWindows = startWin
+        };
+        store.SaveSettings(settings);
+        RefreshState();
     }
 
-    void PickGameExe(Action onSave)
+    void ShowBrowseExeMenu()
+    {
+        browseMenu.Items.Clear();
+
+        var runningMenu = new ToolStripMenuItem("Chọn từ cửa sổ đang chạy");
+        int selfPid = Environment.ProcessId;
+        var seenExes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var entries = new List<(string Label, string Exe)>();
+
+        Process[] procs = Array.Empty<Process>();
+        try
+        {
+            procs = Process.GetProcesses();
+            foreach (var p in procs)
+            {
+                try
+                {
+                    if (p.Id == selfPid || p.MainWindowHandle == IntPtr.Zero) continue;
+                    string title = p.MainWindowTitle;
+                    if (string.IsNullOrWhiteSpace(title)) continue;
+                    string exeName = p.ProcessName + ".exe";
+                    try
+                    {
+                        string? mod = p.MainModule?.FileName;
+                        if (!string.IsNullOrWhiteSpace(mod)) exeName = Path.GetFileName(mod);
+                    }
+                    catch { }
+                    if (seenExes.Add(exeName))
+                    {
+                        string shortTitle = title.Length > 34 ? title[..34] + "…" : title;
+                        entries.Add(($"{shortTitle} ({exeName})", exeName));
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+        finally
+        {
+            foreach (var p in procs) { try { p.Dispose(); } catch { } }
+        }
+
+        if (entries.Count == 0)
+        {
+            runningMenu.DropDownItems.Add(new ToolStripMenuItem("Không có cửa sổ game nào") { Enabled = false });
+        }
+        else
+        {
+            foreach (var (label, exe) in entries.OrderBy(e => e.Label, StringComparer.OrdinalIgnoreCase))
+            {
+                string capturedExe = exe;
+                runningMenu.DropDownItems.Add(new ToolStripMenuItem(label, null, (_, _) => AddGameExecutable(capturedExe)));
+            }
+        }
+
+        var fileItem = new ToolStripMenuItem("Chọn file .exe…", null, (_, _) => PickGameExeFromDialog());
+        browseMenu.Items.Add(runningMenu);
+        browseMenu.Items.Add(fileItem);
+        browseMenu.Show(browseExeBtn, new Point(0, browseExeBtn.Height));
+    }
+
+    void AddGameExecutable(string exeName)
+    {
+        if (string.IsNullOrWhiteSpace(exeName)) return;
+        var list = OptimizerSettings.ParseGameExecutables(exeBox.Text).ToList();
+        if (!list.Any(x => x.Equals(exeName, StringComparison.OrdinalIgnoreCase)))
+            list.Add(exeName);
+        exeBox.Text = string.Join(", ", list);
+        PersistMainSettings();
+        RefreshState();
+    }
+
+    void PickGameExeFromDialog()
     {
         using var dlg = new System.Windows.Forms.OpenFileDialog { Filter = "Game Executable (*.exe)|*.exe", Title = "Chọn tệp .exe của game" };
-        if (dlg.ShowDialog(this) == DialogResult.OK)
-        {
-            exeBox.Text = Path.GetFileName(dlg.FileName);
-            onSave();
-            RefreshState();
-        }
+        modalDepth++;
+        DialogResult res;
+        try { res = dlg.ShowDialog(this); }
+        finally { modalDepth--; }
+
+        if (res == DialogResult.OK)
+            AddGameExecutable(Path.GetFileName(dlg.FileName));
     }
 
     void EditBgApps()
     {
         using var dlg = new Form
         {
-            Text = "Ứng dụng nền cần giới hạn", Size = new(460, 230), StartPosition = FormStartPosition.CenterParent,
+            Text = "Ứng dụng nền cần giới hạn", Size = new(460, 235), StartPosition = FormStartPosition.CenterParent,
             BackColor = Theme.Base, ForeColor = Theme.Ink, FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false, MinimizeBox = false, Font = Theme.Font(9.5f), Padding = new(16)
         };
+        dlg.HandleCreated += (_, _) => Theme.ApplyDarkTitleBar(dlg.Handle);
+
         var apps = Theme.Text(settings.ThrottleApps, 410);
-        var mbps = Theme.Text(settings.ThrottleMbps.ToString(), 90);
+        var mbps = new NumericUpDown
+        {
+            Minimum = 1,
+            Maximum = 500,
+            Value = Math.Clamp(settings.ThrottleMbps, 1, 500),
+            Width = 100,
+            BackColor = Theme.Side,
+            ForeColor = Theme.Ink,
+            Font = Theme.Font(9.5f),
+            BorderStyle = BorderStyle.FixedSingle,
+            Margin = new(0, 2, 0, 8)
+        };
         var save = Theme.Button("Lưu", true);
         var cancel = Theme.Button("Hủy");
         save.DialogResult = DialogResult.OK;
@@ -763,7 +1262,7 @@ sealed class MainForm : Form
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false };
         layout.Controls.Add(Theme.Label("Danh sách tệp .exe (cách nhau bằng dấu phẩy):", 9, true));
         layout.Controls.Add(apps);
-        layout.Controls.Add(Theme.Label("Giới hạn tối đa mỗi app (Mb/s, từ 1 đến 100):", 9, true));
+        layout.Controls.Add(Theme.Label("Giới hạn tối đa mỗi app (Mb/s, từ 1 đến 500):", 9, true));
         layout.Controls.Add(mbps);
         var btns = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
         btns.Controls.AddRange(new Control[] { save, cancel });
@@ -772,9 +1271,14 @@ sealed class MainForm : Form
         dlg.AcceptButton = save;
         dlg.CancelButton = cancel;
 
-        if (dlg.ShowDialog(this) == DialogResult.OK && int.TryParse(mbps.Text.Trim(), out int cap) && cap is >= 1 and <= 100)
+        modalDepth++;
+        DialogResult res;
+        try { res = dlg.ShowDialog(this); }
+        finally { modalDepth--; }
+
+        if (res == DialogResult.OK)
         {
-            settings = settings with { ThrottleApps = apps.Text.Trim(), ThrottleMbps = cap };
+            settings = settings with { ThrottleApps = apps.Text.Trim(), ThrottleMbps = (int)mbps.Value };
             store.SaveSettings(settings);
             RefreshState();
         }
@@ -788,8 +1292,10 @@ sealed class MainForm : Form
             BackColor = Theme.Base, ForeColor = Theme.Ink, FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false, MinimizeBox = false, Font = Theme.Font(9.5f), Padding = new(14)
         };
+        dlg.HandleCreated += (_, _) => Theme.ApplyDarkTitleBar(dlg.Handle);
+
         var grid = Theme.Grid(("Thông số", 150), ("Hiện tại", 105), ("Đề xuất", 105), ("Trạng thái", 90), ("Lý do", 210));
-        foreach (var r in currentNicRecs)
+        foreach (var r in cachedNicRecs)
         {
             int row = grid.Rows.Add(r.DisplayName, r.CurrentDisplay, r.RecommendedDisplay, r.AlreadyOptimal ? "Đã tối ưu" : "Cần chỉnh", r.Reason);
             grid.Rows[row].Cells[3].Style.ForeColor = r.AlreadyOptimal ? Theme.Green : Theme.Amber;
@@ -804,7 +1310,7 @@ sealed class MainForm : Form
                 await orchestrator.NicTuner.Restore();
                 SetStatus("Đã khôi phục Driver Wi-Fi về mặc định.", StatusTone.Neutral);
                 dlg.Close();
-                RefreshState();
+                RefreshState(forceNicRead: true);
             }
             catch (Exception ex) { SetStatus("Lỗi: " + ex.Message, StatusTone.Error); restoreBtn.Enabled = true; }
         };
@@ -814,7 +1320,10 @@ sealed class MainForm : Form
         bar.Controls.AddRange(new Control[] { closeBtn, restoreBtn });
         dlg.Controls.Add(grid);
         dlg.Controls.Add(bar);
-        dlg.ShowDialog(this);
+
+        modalDepth++;
+        try { dlg.ShowDialog(this); }
+        finally { modalDepth--; }
     }
 
     void OpenChannelDialog()
@@ -826,6 +1335,8 @@ sealed class MainForm : Form
             BackColor = Theme.Base, ForeColor = Theme.Ink, FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false, MinimizeBox = false, Font = Theme.Font(9.5f), Padding = new(14)
         };
+        dlg.HandleCreated += (_, _) => Theme.ApplyDarkTitleBar(dlg.Handle);
+
         var recLbl = Theme.Label("Đang đọc danh sách kênh Wi-Fi xung quanh…", 10, true, Theme.Accent);
         recLbl.MaximumSize = new(610, 0);
         var grid = Theme.Grid(("Băng tần", 62), ("Kênh", 52), ("DFS", 46), ("Cùng kênh", 70), ("Chồng lấn", 70), ("Điểm", 56), ("Nhận xét", 180));
@@ -863,12 +1374,21 @@ sealed class MainForm : Form
         dlg.Controls.Add(topBar);
         dlg.Controls.Add(botBar);
         dlg.Shown += async (_, _) => await LoadScan(false);
-        dlg.ShowDialog(this);
+
+        modalDepth++;
+        try { dlg.ShowDialog(this); }
+        finally { modalDepth--; }
     }
 
     void SetStatus(string text, StatusTone tone)
     {
-        if (InvokeRequired) { BeginInvoke(() => SetStatus(text, tone)); return; }
+        if (IsDisposed || closing) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(() => SetStatus(text, tone)); }
+            catch { }
+            return;
+        }
         statusLabel.Text = text;
         statusLabel.ForeColor = tone switch
         {
@@ -882,11 +1402,21 @@ sealed class MainForm : Form
     {
         try
         {
-            string exe = Environment.GetEnvironmentVariable("WIFI_OPTIMIZER_EXE") ?? Application.ExecutablePath;
-            Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true, Verb = "runas" });
+            string exe = ResolveExePath();
+            forceExit = true;
+            Process.Start(new ProcessStartInfo(exe)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                Arguments = "--relaunch"
+            });
             Close();
         }
-        catch (Exception ex) { SetStatus("Không nâng quyền được: " + ex.Message, StatusTone.Error); }
+        catch (Exception ex)
+        {
+            forceExit = false;
+            SetStatus("Không nâng quyền được: " + ex.Message, StatusTone.Error);
+        }
     }
 
     static string ResolveExePath()
@@ -907,56 +1437,88 @@ sealed class MainForm : Form
         catch { return null; }
     }
 
-    protected override void OnHandleCreated(EventArgs e)
-    {
-        base.OnHandleCreated(e);
-        LastIdentityHr = TaskbarIdentity.ApplyWindowIdentity(Handle, ResolveExePath());
-    }
-
     void BuildTray()
     {
         if (smoke)
         {
-            notifier = new NotificationService(null, Icon, () => false);
+            notifier = new NotificationService(null, Icon, () => NotificationMode.Off, () => false);
             return;
         }
-        var menu = new ContextMenuStrip();
+
+        trayMenu = new ContextMenuStrip();
+        Theme.ApplyDarkMenu(trayMenu);
+
         var openItem = new ToolStripMenuItem("Mở cửa sổ", null, (_, _) => ShowFromTray());
         trayToggleItem = new ToolStripMenuItem("Bật tối ưu Wi-Fi ngay", null, async (_, _) =>
         {
-            ShowFromTray();
             await RunBusy(() => ToggleOptimization(false));
         });
-        trayNotifyItem = new ToolStripMenuItem("", null, (_, _) =>
+        trayPauseThrottleItem = new ToolStripMenuItem("Tạm tắt giới hạn tải nền", null, async (_, _) =>
         {
-            settings = settings with { EnableNotifications = !settings.EnableNotifications };
-            store.SaveSettings(settings);
-            RefreshState();
-        });
+            if (!orchestrator.IsSessionActive) return;
+            await RunBusy(async () =>
+            {
+                string? msg = await orchestrator.SetThrottlePaused(!orchestrator.IsThrottlePaused, settings, currentWifi);
+                if (!string.IsNullOrEmpty(msg))
+                    SetStatus(msg, StatusTone.Neutral);
+            });
+        })
+        { Enabled = false };
         var exitItem = new ToolStripMenuItem("Thoát & Khôi phục gốc", null, (_, _) => ExitAndRestore());
-        menu.Items.AddRange(new ToolStripItem[] { openItem, trayToggleItem, trayNotifyItem, new ToolStripSeparator(), exitItem });
+
+        trayMenu.Items.AddRange(new ToolStripItem[]
+        {
+            openItem,
+            trayToggleItem,
+            trayPauseThrottleItem,
+            new ToolStripSeparator(),
+            exitItem
+        });
 
         trayIcon = new NotifyIcon
         {
             Icon = Icon ?? SystemIcons.Application,
             Text = "Wi-Fi Game Optimizer",
-            ContextMenuStrip = menu,
+            ContextMenuStrip = trayMenu,
             Visible = true
         };
         trayIcon.DoubleClick += (_, _) => ShowFromTray();
-        trayIcon.BalloonTipClicked += (_, _) => ShowFromTray();
-        notifier = new NotificationService(trayIcon, Icon, () => settings.EnableNotifications);
+        notifier = new NotificationService(
+            trayIcon,
+            Icon,
+            () => settings.NotifyMode,
+            () => settings.SoundAlertInFullscreen,
+            defaultOnClick: ShowFromTray);
     }
 
     public void ShowFromTray()
     {
         if (IsDisposed || closing) return;
-        if (InvokeRequired) { BeginInvoke(ShowFromTray); return; }
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(ShowFromTray); }
+            catch { }
+            return;
+        }
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Activate();
         TopMost = true;
         TopMost = false;
+        RefreshState(forceNicRead: false);
+    }
+
+    public void RequestGracefulExit()
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(RequestGracefulExit); }
+            catch { }
+            return;
+        }
+        forceExit = true;
+        Close();
     }
 
     void ExitAndRestore()
@@ -968,37 +1530,44 @@ sealed class MainForm : Form
     void OnSessionEnding(object? sender, SessionEndingEventArgs e)
     {
         forceExit = true;
-        CleanupTransientSync();
+        try { orchestrator.GameMode.Disable(); } catch { }
+        try { orchestrator.Throttle.RestoreMeteredSync(); } catch { }
     }
 
     void CleanupTransientSync()
     {
-        if (orchestrator.IsSessionActive)
+        if (!orchestrator.IsSessionActive) return;
+        try
         {
-            try { orchestrator.DisableSession().GetAwaiter().GetResult(); }
-            catch { }
+            Task.Run(() => orchestrator.DisableSession(null)).Wait(TimeSpan.FromSeconds(8));
         }
+        catch { }
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
         if (e.Cancel) return;
-        if (!smoke && !forceExit && e.CloseReason == CloseReason.UserClosing &&
-            settings.MinimizeToTrayWhenActive && orchestrator.IsSessionActive)
+
+        bool shouldMinimize = settings.MinimizeToTrayAlways ||
+            (settings.MinimizeToTrayWhenActive && orchestrator.IsSessionActive);
+        if (!smoke && !forceExit && e.CloseReason == CloseReason.UserClosing && shouldMinimize)
         {
             e.Cancel = true;
             Hide();
-            if (trayIcon != null && !trayTipShown)
+            if (!trayTipShown)
             {
                 trayTipShown = true;
-                trayIcon.ShowBalloonTip(2500, "Wi-Fi Game Optimizer",
-                    "Ứng dụng đang chạy nền ở khay hệ thống để giữ Wi-Fi Game Mode khi chơi game.", ToolTipIcon.Info);
+                notifier?.Notify("tray_minimized", "Wi-Fi Game Optimizer",
+                    "Ứng dụng đang chạy nền ở khay hệ thống để theo dõi Game & tối ưu Wi-Fi.", ToolTipIcon.Info, 60);
             }
             return;
         }
+
         closing = true;
         monitorTimer?.Stop();
+        wlanWatcher?.Dispose();
+        wlanWatcher = null;
         shutdown.Cancel();
         CleanupTransientSync();
         DisposeTrayAndNotifier();
@@ -1008,24 +1577,37 @@ sealed class MainForm : Form
     {
         if (trayIcon != null)
         {
-            trayIcon.Visible = false;
-            trayIcon.Icon = null;
-            trayIcon.Dispose();
+            try { trayIcon.Visible = false; } catch { }
+            try { trayIcon.Icon = null; } catch { }
+            try { trayIcon.Dispose(); } catch { }
             trayIcon = null;
         }
         notifier?.Dispose();
         notifier = null;
+        trayMenu?.Dispose();
+        trayMenu = null;
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            if (Program.RequestGracefulExitAction == RequestGracefulExit)
+                Program.RequestGracefulExitAction = null;
             SystemEvents.SessionEnding -= OnSessionEnding;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             monitorTimer?.Stop();
             monitorTimer?.Dispose();
             monitorTimer = null;
+            wlanWatcher?.Dispose();
+            wlanWatcher = null;
             DisposeTrayAndNotifier();
+            browseMenu.Dispose();
+            toolTip.Dispose();
+            dotGreenIcon?.Dispose();
+            dotGreenIcon = null;
+            dotRedIcon?.Dispose();
+            dotRedIcon = null;
             shutdown.Dispose();
         }
         base.Dispose(disposing);

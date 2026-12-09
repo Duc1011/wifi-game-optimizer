@@ -1,11 +1,15 @@
 using System;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace WiFiGameOptimizer;
 
 static class Theme
 {
+    const int DwmwaUseImmersiveDarkMode = 20;
+    const int DwmwaUseImmersiveDarkModeLegacy = 19;
+
     public static readonly Color Base = Color.FromArgb(13, 19, 33);
     public static readonly Color Side = Color.FromArgb(16, 25, 42);
     public static readonly Color Panel = Color.FromArgb(22, 32, 51);
@@ -16,6 +20,31 @@ static class Theme
     public static readonly Color Green = Color.FromArgb(90, 226, 173);
     public static readonly Color Amber = Color.FromArgb(255, 194, 115);
     public static readonly Color Rose = Color.FromArgb(254, 133, 156);
+
+    public static void ApplyDarkTitleBar(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        try
+        {
+            int enabled = 1;
+            if (DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref enabled, sizeof(int)) != 0)
+                DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkModeLegacy, ref enabled, sizeof(int));
+        }
+        catch { }
+    }
+
+    public static void ApplyDarkMenu(ContextMenuStrip menu)
+    {
+        if (menu == null) return;
+        menu.BackColor = Side;
+        menu.ForeColor = Ink;
+        menu.Font = Font(9.25f);
+        menu.ShowImageMargin = true;
+        menu.Renderer = new DarkMenuRenderer();
+    }
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
     public static Font Font(float size, bool bold = false) => new("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular);
 
@@ -133,5 +162,102 @@ sealed class StyledButton : Button
             TextRenderer.DrawText(pevent.Graphics, Text, Font, ClientRectangle, Theme.Muted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
+    }
+}
+
+sealed class DarkMenuColorTable : ProfessionalColorTable
+{
+    public override Color ToolStripDropDownBackground => Theme.Side;
+    public override Color ImageMarginGradientBegin => Theme.Side;
+    public override Color ImageMarginGradientMiddle => Theme.Side;
+    public override Color ImageMarginGradientEnd => Theme.Side;
+    public override Color MenuBorder => Theme.Border;
+    public override Color MenuItemBorder => Theme.Border;
+    public override Color MenuItemSelected => Theme.Panel;
+    public override Color MenuItemSelectedGradientBegin => Theme.Panel;
+    public override Color MenuItemSelectedGradientEnd => Theme.Panel;
+    public override Color MenuItemPressedGradientBegin => Theme.Border;
+    public override Color MenuItemPressedGradientEnd => Theme.Border;
+    public override Color SeparatorDark => Theme.Border;
+    public override Color SeparatorLight => Theme.Border;
+    public override Color CheckBackground => Theme.Panel;
+    public override Color CheckSelectedBackground => Theme.Border;
+    public override Color CheckPressedBackground => Theme.Border;
+}
+
+sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
+{
+    public DarkMenuRenderer() : base(new DarkMenuColorTable())
+    {
+        RoundedEdges = false;
+    }
+
+    protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+    {
+        using var bg = new SolidBrush(Theme.Side);
+        e.Graphics.FillRectangle(bg, e.AffectedBounds);
+    }
+
+    protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+    {
+        using var pen = new Pen(Theme.Border);
+        var r = new Rectangle(0, 0, e.AffectedBounds.Width - 1, e.AffectedBounds.Height - 1);
+        e.Graphics.DrawRectangle(pen, r);
+    }
+
+    protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
+    {
+        using var bg = new SolidBrush(Theme.Side);
+        e.Graphics.FillRectangle(bg, e.AffectedBounds);
+    }
+
+    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+    {
+        var rect = new Rectangle(2, 1, e.Item.Width - 4, e.Item.Height - 2);
+        Color fill = e.Item.Enabled && e.Item.Selected
+            ? Color.FromArgb(35, 50, 76)
+            : Theme.Side;
+        using var b = new SolidBrush(fill);
+        e.Graphics.FillRectangle(b, rect);
+        if (e.Item.Enabled && e.Item.Selected)
+        {
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawRectangle(pen, rect.X, rect.Y, rect.Width - 1, rect.Height - 1);
+        }
+    }
+
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        e.TextColor = e.Item.Enabled ? Theme.Ink : Theme.Muted;
+        base.OnRenderItemText(e);
+    }
+
+    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+    {
+        int y = e.Item.Height / 2;
+        using var pen = new Pen(Theme.Border);
+        e.Graphics.DrawLine(pen, 8, y, e.Item.Width - 8, y);
+    }
+
+    protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+    {
+        var r = new Rectangle(e.ImageRectangle.X + 1, e.ImageRectangle.Y + 1, e.ImageRectangle.Width - 2, e.ImageRectangle.Height - 2);
+        using var fill = new SolidBrush(Theme.Panel);
+        using var pen = new Pen(Theme.Accent);
+        e.Graphics.FillRectangle(fill, r);
+        e.Graphics.DrawRectangle(pen, r);
+        using var checkPen = new Pen(Theme.Green, 2f);
+        e.Graphics.DrawLines(checkPen, new[]
+        {
+            new Point(r.Left + 3, r.Top + r.Height / 2),
+            new Point(r.Left + r.Width / 2 - 1, r.Bottom - 4),
+            new Point(r.Right - 3, r.Top + 4)
+        });
+    }
+
+    protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+    {
+        e.ArrowColor = e.Item?.Enabled == true ? Theme.Muted : Theme.Border;
+        base.OnRenderArrow(e);
     }
 }

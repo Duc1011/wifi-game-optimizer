@@ -9,7 +9,8 @@ using System.Threading.Tasks;
 namespace WiFiGameOptimizer;
 
 record WifiBss(string Ssid, string Bssid, string Band, int Channel, int FrequencyMhz,
-    int WidthMhz, int Rssi, int LinkQuality, string PhyType, bool IsDfs, bool IsCurrent);
+    int WidthMhz, int Rssi, int LinkQuality, string PhyType, bool IsDfs, bool IsCurrent,
+    int? QbssUtilPct = null, bool? HasWmm = null);
 
 record ChannelScore(string Band, int Channel, bool IsDfs, int CoChannelAps, int OverlapAps,
     int StrongestRssi, double InterferenceScore, bool IsCurrent, string Note);
@@ -109,20 +110,27 @@ static class WifiChannelAdvisor
             if (channel <= 0) continue;
 
             int width = 20;
+            int? qbssUtilPct = null;
+            bool? hasWmm = null;
             long absIe = (long)entry + ieOffset;
             if (ieSize > 0 && absIe >= entry + 360 && absIe + ieSize <= totalSize)
-                width = ParseIeChannelWidth(raw.Slice((int)absIe, (int)ieSize), band);
+                (width, qbssUtilPct, hasWmm) = ParseIes(raw.Slice((int)absIe, (int)ieSize), band);
 
             bool isDfs = band == "5 GHz" && channel is >= 52 and <= 144;
             bool isCurrent = !string.IsNullOrEmpty(currentBssid) && bssid.Equals(currentBssid, StringComparison.OrdinalIgnoreCase);
-            list.Add(new(ssid, bssid, band, channel, freqMhz, width, rssi, quality, PhyLabel(phy), isDfs, isCurrent));
+            list.Add(new(ssid, bssid, band, channel, freqMhz, width, rssi, quality, PhyLabel(phy), isDfs, isCurrent, qbssUtilPct, hasWmm));
         }
         return list.OrderByDescending(n => n.IsCurrent).ThenByDescending(n => n.Rssi).ToArray();
     }
 
-    internal static int ParseIeChannelWidth(ReadOnlySpan<byte> ies, string band = "5 GHz")
+    internal static int ParseIeChannelWidth(ReadOnlySpan<byte> ies, string band = "5 GHz") =>
+        ParseIes(ies, band).WidthMhz;
+
+    internal static (int WidthMhz, int? QbssUtilPct, bool? HasWmm) ParseIes(ReadOnlySpan<byte> ies, string band = "5 GHz")
     {
         int width = 20;
+        int? qbssUtilPct = null;
+        bool hasWmm = false;
         int pos = 0;
         while (pos + 2 <= ies.Length)
         {
@@ -131,8 +139,18 @@ static class WifiChannelAdvisor
             pos += 2;
             if (pos + len > ies.Length) break;
             var body = ies.Slice(pos, len);
-            if (id == 61 && len >= 2 && (body[1] & 0x03) != 0)
+            if (id == 11 && len >= 5)
+            {
+                qbssUtilPct = (int)Math.Round(body[2] * 100.0 / 255.0);
+            }
+            else if (id == 221 && len >= 7 && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xF2 && body[3] == 0x02)
+            {
+                hasWmm = true;
+            }
+            else if (id == 61 && len >= 2 && (body[1] & 0x03) != 0)
+            {
                 width = Math.Max(width, 40);
+            }
             else if (band != "2,4 GHz" && id == 192 && len >= 1)
             {
                 if (body[0] == 1) width = Math.Max(width, 80);
@@ -145,7 +163,9 @@ static class WifiChannelAdvisor
             }
             pos += len;
         }
-        return band == "2,4 GHz" ? Math.Min(width, 40) : width;
+        int finalWidth = band == "2,4 GHz" ? Math.Min(width, 40) : width;
+        bool? finalHasWmm = ies.Length > 0 ? hasWmm : null;
+        return (finalWidth, qbssUtilPct, finalHasWmm);
     }
 
     internal static (string Band, int Channel) FrequencyToChannel(int freqMhz) => freqMhz switch
@@ -185,7 +205,15 @@ static class WifiChannelAdvisor
         }
         else rec = "Đã hoàn tất phân tích phổ sóng.";
 
-        string detail = $"Đọc {networks.Length} điểm phát ({neighbors.Length} AP hàng xóm). Router: ưu tiên non-DFS (36-48 hoặc 149-161), độ rộng 80 MHz, bật WMM.";
+        var currentAp = networks.FirstOrDefault(n => n.IsCurrent) ??
+            (!string.IsNullOrEmpty(currentBssid)
+                ? networks.FirstOrDefault(n => n.Bssid.Equals(currentBssid, StringComparison.OrdinalIgnoreCase))
+                : null);
+        string wmmWarn = currentAp?.HasWmm == false
+            ? " CẢNH BÁO: AP tắt WMM (gói ưu tiên DSCP có thể bị bỏ qua)."
+            : "";
+
+        string detail = $"Đọc {networks.Length} điểm phát ({neighbors.Length} AP hàng xóm). Router: ưu tiên non-DFS (36-48 hoặc 149-161), độ rộng 80 MHz, bật WMM.{wmmWarn}";
         return new(DateTimeOffset.UtcNow, adapterName, currentBssid, currentChannel, currentBand, currentDfs,
             networks, scores5, scores24, rec, detail);
     }
@@ -199,21 +227,28 @@ static class WifiChannelAdvisor
             int co = 0, overlap = 0, strongest = -100;
             double penalty = dfs ? 40.0 : ch == 165 ? 15.0 : 0.0;
             int group = Band80Group(ch);
+            int group160 = Band160Group(ch);
             foreach (var ap in aps5)
             {
                 double weight = Math.Clamp((Math.Clamp(ap.Rssi, -95, -30) + 95) / 65.0, 0.1, 1.0);
-                if (ap.Channel == ch)
+                bool isCo = ap.Channel == ch;
+                bool isOverlap = !isCo && (
+                    (ap.WidthMhz >= 40 && group != 0 && Band80Group(ap.Channel) == group) ||
+                    (ap.WidthMhz >= 160 && group160 != 0 && Band160Group(ap.Channel) == group160));
+                if (isCo)
                 {
                     co++;
                     strongest = Math.Max(strongest, ap.Rssi);
                     penalty += weight * 25.0;
                 }
-                else if (ap.WidthMhz >= 40 && Band80Group(ap.Channel) == group && group != 0)
+                else if (isOverlap)
                 {
                     overlap++;
                     strongest = Math.Max(strongest, ap.Rssi);
-                    penalty += weight * (ap.WidthMhz >= 80 ? 14.0 : 9.0);
+                    penalty += weight * (ap.WidthMhz >= 160 ? 16.0 : ap.WidthMhz >= 80 ? 14.0 : 9.0);
                 }
+                if ((isCo || isOverlap) && ap.QbssUtilPct is > 0)
+                    penalty += (Math.Clamp(ap.QbssUtilPct.Value, 0, 100) / 100.0) * 18.0;
             }
             bool isCur = currentBand == "5 GHz" && currentChannel == ch;
             string note = dfs ? "DFS (tránh nếu có thể)"
@@ -238,6 +273,8 @@ static class WifiChannelAdvisor
                 strongest = Math.Max(strongest, ap.Rssi);
                 if (diff == 0) { co++; penalty += weight * 25.0; }
                 else { overlap++; penalty += weight * 25.0 * (5 - diff) / 5.0; }
+                if (ap.QbssUtilPct is > 0)
+                    penalty += (Math.Clamp(ap.QbssUtilPct.Value, 0, 100) / 100.0) * 18.0;
             }
             bool isCur = currentBand == "2,4 GHz" && currentChannel == ch;
             string note = co == 0 && overlap == 0 ? "Sạch" : $"{co} cùng / {overlap} đè kênh";
@@ -253,6 +290,13 @@ static class WifiChannelAdvisor
         >= 116 and <= 128 => 4,
         >= 132 and <= 144 => 5,
         >= 149 and <= 161 => 6,
+        _ => 0
+    };
+
+    static int Band160Group(int ch) => ch switch
+    {
+        >= 36 and <= 64 => 1,
+        >= 100 and <= 128 => 2,
         _ => 0
     };
 

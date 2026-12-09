@@ -1,24 +1,31 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 
 namespace WiFiGameOptimizer;
 
 record BgThrottleRule(string PolicyName, string Executable, int MbpsLimit);
 
-record BgThrottleBackup(BgThrottleRule[] Rules, bool Active);
+record BgThrottleBackup(BgThrottleRule[] Rules, bool Active,
+    string? MeteredProfileName = null, string? OrigWifiCost = null, bool AppliedMetered = false, string[]? SuspendedBitsIds = null);
 
 interface IBgThrottleBackend
 {
     Task CreateThrottles(BgThrottleRule[] rules);
     Task RemoveThrottles(string[] policyNames);
+    Task<(string? OrigCost, string[] SuspendedBits)> EnableDownloadSuppression(string? profileName) =>
+        Task.FromResult<(string?, string[])>((null, Array.Empty<string>()));
+    Task DisableDownloadSuppression(string? profileName, string? origCost, string[]? suspendedBits) =>
+        Task.CompletedTask;
 }
 
 sealed class BackgroundThrottleManager
 {
     public const string Prefix = "WFR_Limit_";
-    const string FileName = "throttle-backup.json";
+    internal const string FileName = "throttle-backup.json";
     readonly StateStore store;
     readonly IBgThrottleBackend backend;
 
@@ -28,40 +35,124 @@ sealed class BackgroundThrottleManager
         this.backend = backend;
     }
 
+    internal IBgThrottleBackend Backend => backend;
+    internal StateStore Store => store;
+
     public BgThrottleBackup? Current => store.Load<BgThrottleBackup>(FileName);
 
-    public static IEnumerable<(string Executable, int MbpsLimit)> ParseApps(string raw, int mbpsLimit) =>
-        raw.Split(new[] { ',', ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-            .Select(s => s.Trim())
-            .Where(s => s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && s.Length > 4)
-            .Select(s => (s, Math.Clamp(mbpsLimit, 1, 100)));
-
-    public async Task<int> ApplyForSession(IEnumerable<(string Executable, int MbpsLimit)> targets)
+    internal static HashSet<string> BuildExcludedSet(IEnumerable<string>? excludedExes)
     {
-        if (Current != null) await ClearSession();
-        var list = targets.Where(t => !string.IsNullOrWhiteSpace(t.Executable) && t.MbpsLimit is >= 1 and <= 100)
-            .DistinctBy(t => t.Executable, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        if (list.Length == 0) return 0;
-
-        var rules = list.Select(t =>
+        var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            string clean = new(t.Executable.Where(char.IsLetterOrDigit).ToArray());
-            if (clean.Length == 0) clean = "App";
-            return new BgThrottleRule(Prefix + clean, t.Executable.Trim(), t.MbpsLimit);
-        }).ToArray();
+            "gearup_booster.exe"
+        };
+        if (excludedExes != null)
+        {
+            foreach (string raw in excludedExes)
+            {
+                foreach (string exe in OptimizerSettings.ParseGameExecutables(raw))
+                    excluded.Add(exe);
+            }
+        }
+        return excluded;
+    }
 
-        store.Save(FileName, new BgThrottleBackup(rules, false));
+    internal static BgThrottleRule[] BuildRules(IEnumerable<(string Executable, int MbpsLimit)> targets,
+        IEnumerable<string>? excludedExes = null)
+    {
+        var excluded = BuildExcludedSet(excludedExes);
+        var list = targets
+            .Where(t => !string.IsNullOrWhiteSpace(t.Executable) &&
+                        t.MbpsLimit is >= 1 and <= 500 &&
+                        !excluded.Contains(t.Executable.Trim()))
+            .DistinctBy(t => t.Executable.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (list.Length == 0) return Array.Empty<BgThrottleRule>();
+
+        var seenPolicyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var rules = new List<BgThrottleRule>(list.Length);
+        foreach (var t in list)
+        {
+            string exe = t.Executable.Trim();
+            string clean = new(exe.Where(char.IsLetterOrDigit).ToArray());
+            if (clean.Length == 0) clean = "App";
+            string pName = Prefix + clean;
+            if (!seenPolicyNames.Add(pName)) continue;
+            rules.Add(new BgThrottleRule(pName, exe, t.MbpsLimit));
+        }
+        return rules.ToArray();
+    }
+
+    public static IEnumerable<(string Executable, int MbpsLimit)> ParseApps(
+        string raw, int mbpsLimit, IEnumerable<string>? excludedExes = null)
+    {
+        var excluded = BuildExcludedSet(excludedExes);
+        return raw.Split(new[] { ',', ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(s => s.Trim())
+            .Where(s => s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && s.Length > 4 && !excluded.Contains(s))
+            .Select(s => (s, Math.Clamp(mbpsLimit, 1, 500)));
+    }
+
+    public async Task<int> ApplyForSession(
+        IEnumerable<(string Executable, int MbpsLimit)> targets,
+        IEnumerable<string>? excludedExes = null,
+        bool blockBackgroundDownloads = true,
+        string? profileName = null)
+    {
+        if (Current != null) await ClearSession().ConfigureAwait(false);
+
+        var rules = BuildRules(targets, excludedExes);
+        if (rules.Length == 0 && !blockBackgroundDownloads) return 0;
+
+        string? resolvedProfile = blockBackgroundDownloads
+            ? (string.IsNullOrWhiteSpace(profileName) && backend is WindowsBgThrottleBackend
+                ? WindowsBgThrottleBackend.ResolveActiveWlanProfileName()
+                : profileName)
+            : null;
+
+        if (rules.Length > 0)
+            store.Save(FileName, new BgThrottleBackup(rules, false));
+
         try
         {
-            await backend.CreateThrottles(rules);
-            store.Save(FileName, new BgThrottleBackup(rules, true));
+            if (rules.Length > 0)
+                await backend.CreateThrottles(rules).ConfigureAwait(false);
+
+            string? origCost = null;
+            string[] suspendedBits = Array.Empty<string>();
+            if (blockBackgroundDownloads)
+            {
+                try
+                {
+                    (origCost, suspendedBits) = await backend.EnableDownloadSuppression(resolvedProfile).ConfigureAwait(false);
+                }
+                catch
+                {
+                    origCost = null;
+                    suspendedBits = Array.Empty<string>();
+                }
+            }
+
+            bool appliedMetered = !string.IsNullOrWhiteSpace(origCost);
+            if (rules.Length == 0 && !appliedMetered && suspendedBits.Length == 0)
+                return 0;
+
+            store.Save(FileName, new BgThrottleBackup(
+                rules,
+                true,
+                appliedMetered ? resolvedProfile : null,
+                origCost,
+                appliedMetered,
+                suspendedBits.Length > 0 ? suspendedBits : null));
             return rules.Length;
         }
         catch
         {
-            try { await backend.RemoveThrottles(rules.Select(r => r.PolicyName).ToArray()); }
-            catch { }
+            if (rules.Length > 0)
+            {
+                try { await backend.RemoveThrottles(rules.Select(r => r.PolicyName).ToArray()).ConfigureAwait(false); }
+                catch { }
+            }
             store.Save<BgThrottleBackup?>(FileName, null);
             throw;
         }
@@ -76,7 +167,17 @@ sealed class BackgroundThrottleManager
             if (!r.PolicyName.StartsWith(Prefix, StringComparison.Ordinal))
                 throw new InvalidOperationException("Từ chối xóa policy không mang tiền tố WFR_Limit_.");
         }
-        await backend.RemoveThrottles(backup.Rules.Select(r => r.PolicyName).ToArray());
+        if (backup.Rules.Length > 0)
+            await backend.RemoveThrottles(backup.Rules.Select(r => r.PolicyName).ToArray()).ConfigureAwait(false);
+
+        if (backup.AppliedMetered || backup.SuspendedBitsIds is { Length: > 0 })
+        {
+            await backend.DisableDownloadSuppression(
+                backup.MeteredProfileName,
+                backup.AppliedMetered ? backup.OrigWifiCost : null,
+                backup.SuspendedBitsIds).ConfigureAwait(false);
+        }
+
         store.Save<BgThrottleBackup?>(FileName, null);
     }
 
@@ -85,28 +186,69 @@ sealed class BackgroundThrottleManager
         var backup = Current;
         if (backup == null) return null;
         int count = backup.Rules.Length;
-        await ClearSession();
-        return $"Đã gỡ {count} giới hạn tải nền (WFR_Limit_*) từ lần chạy trước.";
+        await ClearSession().ConfigureAwait(false);
+        return count > 0
+            ? $"Đã gỡ {count} giới hạn tải nền (WFR_Limit_*) từ lần chạy trước."
+            : "Đã khôi phục cấu hình tải nền Wi-Fi từ lần chạy trước.";
+    }
+
+    public void RestoreMeteredSync()
+    {
+        var backup = Current;
+        if (backup == null) return;
+
+        bool meteredRestored = true;
+        if (backup.AppliedMetered &&
+            !string.IsNullOrWhiteSpace(backup.MeteredProfileName) &&
+            !string.IsNullOrWhiteSpace(backup.OrigWifiCost))
+        {
+            meteredRestored = WindowsBgThrottleBackend.SetWlanProfileCostSync(backup.MeteredProfileName, backup.OrigWifiCost);
+        }
+
+        bool hasBits = backup.SuspendedBitsIds is { Length: > 0 };
+        if (meteredRestored && !hasBits)
+        {
+            store.Save<BgThrottleBackup?>(FileName, null);
+        }
+        else
+        {
+            store.Save(FileName, backup with
+            {
+                Rules = Array.Empty<BgThrottleRule>(),
+                Active = false,
+                AppliedMetered = backup.AppliedMetered && !meteredRestored
+            });
+        }
     }
 }
 
 sealed class WindowsBgThrottleBackend : IBgThrottleBackend
 {
+    internal static List<string> BuildCreateThrottleStatements(BgThrottleRule[] rules)
+    {
+        var lines = new List<string>();
+        foreach (var r in rules)
+        {
+            string p = r.PolicyName.Replace("'", "''");
+            string exe = r.Executable.Replace("'", "''");
+            long bps = r.MbpsLimit * 1_000_000L;
+            lines.Add($"if (Get-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -ErrorAction SilentlyContinue) {{ Remove-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -Confirm:$false -ErrorAction Stop }}");
+            lines.Add(
+                $"try {{ New-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -AppPathNameMatchCondition '{exe}' -ThrottleRateActionBitsPerSecond {bps} -DSCPAction 8 -NetworkProfile All -ErrorAction Stop | Out-Null }} " +
+                $"catch {{ try {{ New-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -AppPathNameMatchCondition '{exe}' -ThrottleRateActionBitsPerSecond {bps} -NetworkProfile All -ErrorAction Stop | Out-Null }} " +
+                $"catch {{ New-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -AppPathNameMatchCondition '{exe}' -ThrottleRateActionBitsPerSecond {bps} -ErrorAction Stop | Out-Null }} }}");
+        }
+        return lines;
+    }
+
     public async Task CreateThrottles(BgThrottleRule[] rules)
     {
         if (rules.Length == 0) return;
         if (!WifiInfo.IsAdmin)
             throw new InvalidOperationException("Cần quyền Quản trị để giới hạn băng thông ứng dụng nền.");
         var lines = new List<string> { "$ErrorActionPreference='Stop'" };
-        foreach (var r in rules)
-        {
-            string p = r.PolicyName.Replace("'", "''");
-            string exe = r.Executable.Replace("'", "''");
-            long bps = r.MbpsLimit * 1_000_000L;
-            lines.Add($"if (Get-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -ErrorAction SilentlyContinue) {{ Remove-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -Confirm:$false }}");
-            lines.Add($"try {{ New-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -AppPathNameMatchCondition '{exe}' -ThrottleRateActionBitsPerSecond {bps} -NetworkProfile All -ErrorAction Stop | Out-Null }} catch {{ New-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -AppPathNameMatchCondition '{exe}' -ThrottleRateActionBitsPerSecond {bps} -ErrorAction Stop | Out-Null }}");
-        }
-        await WindowsNicPropertyBackend.RunPowerShell(string.Join("; ", lines), 30);
+        lines.AddRange(BuildCreateThrottleStatements(rules));
+        await WindowsNicPropertyBackend.RunPowerShell(string.Join("; ", lines), 30).ConfigureAwait(false);
     }
 
     public async Task RemoveThrottles(string[] policyNames)
@@ -122,6 +264,190 @@ sealed class WindowsBgThrottleBackend : IBgThrottleBackend
             string p = name.Replace("'", "''");
             lines.Add($"if (Get-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -ErrorAction SilentlyContinue) {{ Remove-NetQosPolicy -PolicyStore ActiveStore -Name '{p}' -Confirm:$false }}");
         }
-        await WindowsNicPropertyBackend.RunPowerShell(string.Join("; ", lines), 25);
+        await WindowsNicPropertyBackend.RunPowerShell(string.Join("; ", lines), 25).ConfigureAwait(false);
+    }
+
+    public async Task<(string? OrigCost, string[] SuspendedBits)> EnableDownloadSuppression(string? profileName)
+    {
+        string? resolvedProfile = string.IsNullOrWhiteSpace(profileName)
+            ? ResolveActiveWlanProfileName()
+            : profileName.Trim();
+
+        string? origCost = null;
+        if (!string.IsNullOrWhiteSpace(resolvedProfile))
+        {
+            string? currentCost = ReadWlanProfileCostSync(resolvedProfile);
+            if (!string.IsNullOrWhiteSpace(currentCost) &&
+                !string.Equals(currentCost, "Fixed", StringComparison.OrdinalIgnoreCase) &&
+                SetWlanProfileCostSync(resolvedProfile, "Fixed"))
+            {
+                origCost = currentCost;
+            }
+        }
+
+        string[] suspendedBits = Array.Empty<string>();
+        if (WifiInfo.IsAdmin)
+        {
+            try
+            {
+                const string bitsCmd =
+                    "$ErrorActionPreference='SilentlyContinue'; " +
+                    "$svc = Get-Service -Name BITS -ErrorAction SilentlyContinue; " +
+                    "if ($svc -and $svc.Status -eq 'Running') { " +
+                    "Import-Module BitsTransfer -ErrorAction SilentlyContinue; " +
+                    "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; " +
+                    "Get-BitsTransfer -ErrorAction SilentlyContinue | Where-Object { " +
+                    "$_.JobState -in @('Transferring','Connecting','Queued') -and " +
+                    "$_.OwnerAccount -and $_.OwnerAccount -notmatch '^(NT AUTHORITY|BUILTIN)\\\\' -and " +
+                    "$_.OwnerAccount -eq $me " +
+                    "} | ForEach-Object { try { Suspend-BitsTransfer -BitsJob $_ -Confirm:$false -ErrorAction Stop | Out-Null; $_.JobId.ToString() } catch {} } " +
+                    "}";
+                string output = await WindowsNicPropertyBackend.RunPowerShellWithOutput(bitsCmd, 15).ConfigureAwait(false);
+                suspendedBits = output
+                    .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Select(s => s.Trim())
+                    .Where(s => Guid.TryParse(s, out _))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            }
+            catch
+            {
+                suspendedBits = Array.Empty<string>();
+            }
+        }
+
+        return (origCost, suspendedBits);
+    }
+
+    public async Task DisableDownloadSuppression(string? profileName, string? origCost, string[]? suspendedBits)
+    {
+        if (!string.IsNullOrWhiteSpace(profileName) && !string.IsNullOrWhiteSpace(origCost))
+            SetWlanProfileCostSync(profileName, origCost);
+
+        if (suspendedBits is { Length: > 0 } && WifiInfo.IsAdmin)
+        {
+            var validIds = suspendedBits
+                .Where(id => Guid.TryParse(id, out _))
+                .Select(id => "'" + Guid.Parse(id).ToString("D") + "'")
+                .ToArray();
+            if (validIds.Length > 0)
+            {
+                try
+                {
+                    string cmd =
+                        "$ErrorActionPreference='SilentlyContinue'; " +
+                        "$svc = Get-Service -Name BITS -ErrorAction SilentlyContinue; " +
+                        "if ($svc -and $svc.Status -eq 'Running') { " +
+                        "Import-Module BitsTransfer -ErrorAction SilentlyContinue; " +
+                        $"$ids = @({string.Join(",", validIds)}); " +
+                        "Get-BitsTransfer -ErrorAction SilentlyContinue | Where-Object { $ids -contains $_.JobId.ToString() } | " +
+                        "ForEach-Object { try { Resume-BitsTransfer -BitsJob $_ -Asynchronous -ErrorAction SilentlyContinue | Out-Null } catch {} } " +
+                        "}";
+                    await WindowsNicPropertyBackend.RunPowerShellWithOutput(cmd, 15).ConfigureAwait(false);
+                }
+                catch { }
+            }
+        }
+    }
+
+    internal static string? ResolveActiveWlanProfileName()
+    {
+        try
+        {
+            var (exit, stdout) = RunNetshSync("wlan show interfaces");
+            if (exit != 0 || string.IsNullOrWhiteSpace(stdout)) return null;
+            foreach (string rawLine in stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                int colon = rawLine.IndexOf(':');
+                if (colon <= 0) continue;
+                string key = rawLine[..colon].Trim();
+                if (key.Equals("Profile", StringComparison.OrdinalIgnoreCase) ||
+                    key.Equals("Hồ sơ", StringComparison.OrdinalIgnoreCase))
+                {
+                    string val = rawLine[(colon + 1)..].Trim();
+                    if (!string.IsNullOrEmpty(val)) return val;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    static string? ReadWlanProfileCostSync(string profileName)
+    {
+        try
+        {
+            string safe = profileName.Replace("\"", "");
+            if (string.IsNullOrWhiteSpace(safe)) return null;
+            var (exit, stdout) = RunNetshSync($"wlan show profile name=\"{safe}\"");
+            if (exit != 0 || string.IsNullOrWhiteSpace(stdout)) return null;
+            foreach (string rawLine in stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                int colon = rawLine.IndexOf(':');
+                if (colon <= 0) continue;
+                string key = rawLine[..colon].Trim();
+                if (!key.Equals("Cost", StringComparison.OrdinalIgnoreCase) &&
+                    !key.Equals("Chi phí", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string val = rawLine[(colon + 1)..].Trim();
+                if (val.Equals("Unrestricted", StringComparison.OrdinalIgnoreCase) ||
+                    val.Contains("Không giới hạn", StringComparison.OrdinalIgnoreCase))
+                    return "Unrestricted";
+                if (val.Equals("Fixed", StringComparison.OrdinalIgnoreCase) ||
+                    val.Contains("Cố định", StringComparison.OrdinalIgnoreCase))
+                    return "Fixed";
+                if (val.Equals("Variable", StringComparison.OrdinalIgnoreCase) ||
+                    val.Contains("Biến đổi", StringComparison.OrdinalIgnoreCase))
+                    return "Variable";
+                if (val.Equals("Default", StringComparison.OrdinalIgnoreCase) ||
+                    val.Contains("Mặc định", StringComparison.OrdinalIgnoreCase))
+                    return "Default";
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    internal static bool SetWlanProfileCostSync(string profileName, string cost)
+    {
+        string normalizedCost = cost switch
+        {
+            _ when cost.Equals("Unrestricted", StringComparison.OrdinalIgnoreCase) => "Unrestricted",
+            _ when cost.Equals("Fixed", StringComparison.OrdinalIgnoreCase) => "Fixed",
+            _ when cost.Equals("Variable", StringComparison.OrdinalIgnoreCase) => "Variable",
+            _ when cost.Equals("Default", StringComparison.OrdinalIgnoreCase) => "Default",
+            _ => ""
+        };
+        if (normalizedCost.Length == 0) return false;
+        string safe = profileName.Replace("\"", "");
+        if (string.IsNullOrWhiteSpace(safe)) return false;
+
+        try
+        {
+            var (exit, _) = RunNetshSync($"wlan set profileparameter name=\"{safe}\" cost={normalizedCost}");
+            return exit == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static (int ExitCode, string Output) RunNetshSync(string args)
+    {
+        var start = new ProcessStartInfo("netsh", args)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        using var proc = Process.Start(start);
+        if (proc == null) return (-1, "");
+        string stdout = proc.StandardOutput.ReadToEnd();
+        proc.WaitForExit(4000);
+        return (proc.HasExited ? proc.ExitCode : -1, stdout);
     }
 }

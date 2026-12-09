@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Media;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -11,22 +12,50 @@ enum TrayHealth { Idle, ActiveOk, WarningError }
 
 sealed class NotificationService : IDisposable
 {
+    const int QunsBusy = 2;
+    const int QunsRunningD3dFullScreen = 3;
+    const int QunsPresentationMode = 4;
+
     readonly NotifyIcon? trayIcon;
-    readonly Func<bool> isEnabled;
+    readonly Func<NotificationMode> getMode;
+    readonly Func<bool> getSoundInFullscreen;
+    readonly Action? defaultOnClick;
+    readonly Func<bool>? isFullscreenOverride;
     readonly Dictionary<TrayHealth, Icon> icons = new();
     readonly Dictionary<string, (string Message, DateTimeOffset Time)> recent = new(StringComparer.Ordinal);
     TrayHealth? currentHealth;
     string? currentTooltip;
+    Action? lastClickAction;
     bool disposed;
 
+    public string? LastKey { get; private set; }
+
     public NotificationService(NotifyIcon? trayIcon, Icon? baseIcon, Func<bool> isEnabled)
+        : this(trayIcon, baseIcon, () => isEnabled() ? NotificationMode.All : NotificationMode.Off, () => false)
+    {
+    }
+
+    public NotificationService(
+        NotifyIcon? trayIcon,
+        Icon? baseIcon,
+        Func<NotificationMode> getMode,
+        Func<bool> getSoundInFullscreen,
+        Action? defaultOnClick = null,
+        Func<bool>? isFullscreenOverride = null)
     {
         this.trayIcon = trayIcon;
-        this.isEnabled = isEnabled;
+        this.getMode = getMode;
+        this.getSoundInFullscreen = getSoundInFullscreen;
+        this.defaultOnClick = defaultOnClick;
+        this.isFullscreenOverride = isFullscreenOverride;
+
         Icon seed = baseIcon ?? SystemIcons.Application;
         icons[TrayHealth.Idle] = (Icon)seed.Clone();
         icons[TrayHealth.ActiveOk] = CreateBadgeIcon(seed, Theme.Green);
         icons[TrayHealth.WarningError] = CreateBadgeIcon(seed, Theme.Rose);
+
+        if (this.trayIcon != null)
+            this.trayIcon.BalloonTipClicked += OnBalloonClicked;
     }
 
     public Icon GetIcon(TrayHealth health) => icons[health];
@@ -40,23 +69,46 @@ sealed class NotificationService : IDisposable
         currentHealth = health;
         currentTooltip = safeTooltip;
         if (trayIcon == null) return;
-        trayIcon.Icon = icons[health];
-        trayIcon.Text = safeTooltip;
+        try
+        {
+            trayIcon.Icon = icons[health];
+            trayIcon.Text = safeTooltip;
+        }
+        catch { }
     }
 
-    public bool Notify(string key, string title, string message, ToolTipIcon icon, int cooldownSeconds = 20)
+    public bool Notify(string key, string title, string message, ToolTipIcon icon, int cooldownSeconds = 20, Action? onClick = null)
     {
-        if (disposed || !TryRecordNotification(key, message, cooldownSeconds, DateTimeOffset.UtcNow))
+        if (disposed || !TryRecordNotification(key, message, cooldownSeconds, DateTimeOffset.UtcNow, icon))
             return false;
+
+        LastKey = key;
+        lastClickAction = onClick;
+
+        bool fullscreen = isFullscreenOverride?.Invoke() ?? IsFullscreenOrBusy();
+        if (fullscreen)
+        {
+            if (getSoundInFullscreen())
+            {
+                try { SystemSounds.Asterisk.Play(); }
+                catch { }
+            }
+            return true;
+        }
+
         if (trayIcon == null) return true;
         try { trayIcon.ShowBalloonTip(3500, title, message, icon); }
         catch { }
         return true;
     }
 
-    internal bool TryRecordNotification(string key, string message, int cooldownSeconds, DateTimeOffset now)
+    internal bool TryRecordNotification(string key, string message, int cooldownSeconds, DateTimeOffset now) =>
+        TryRecordNotification(key, message, cooldownSeconds, now, ToolTipIcon.Info);
+
+    internal bool TryRecordNotification(string key, string message, int cooldownSeconds, DateTimeOffset now, ToolTipIcon icon)
     {
-        if (!isEnabled()) return false;
+        var mode = getMode();
+        if (!ShouldShow(mode, icon)) return false;
         if (recent.TryGetValue(key, out var prev) &&
             string.Equals(prev.Message, message, StringComparison.Ordinal) &&
             (now - prev.Time).TotalSeconds < cooldownSeconds)
@@ -64,6 +116,39 @@ sealed class NotificationService : IDisposable
         recent[key] = (message, now);
         return true;
     }
+
+    internal static bool ShouldShow(NotificationMode mode, ToolTipIcon icon) => mode switch
+    {
+        NotificationMode.Off => false,
+        NotificationMode.ErrorsOnly => icon is ToolTipIcon.Error or ToolTipIcon.Warning,
+        _ => true
+    };
+
+    internal static bool IsFullscreenOrBusy()
+    {
+        try
+        {
+            int hr = SHQueryUserNotificationState(out int state);
+            if (hr != 0) return false;
+            return state is QunsBusy or QunsRunningD3dFullScreen or QunsPresentationMode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal bool InvokeLastClick()
+    {
+        if (disposed) return false;
+        var action = lastClickAction ?? defaultOnClick;
+        if (action == null) return false;
+        try { action(); }
+        catch { }
+        return true;
+    }
+
+    void OnBalloonClicked(object? sender, EventArgs e) => InvokeLastClick();
 
     static Icon CreateBadgeIcon(Icon baseIcon, Color dotColor)
     {
@@ -94,6 +179,7 @@ sealed class NotificationService : IDisposable
         disposed = true;
         if (trayIcon != null)
         {
+            try { trayIcon.BalloonTipClicked -= OnBalloonClicked; } catch { }
             try { trayIcon.Icon = null; } catch { }
         }
         foreach (var icon in icons.Values)
@@ -103,4 +189,7 @@ sealed class NotificationService : IDisposable
 
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("shell32.dll")]
+    static extern int SHQueryUserNotificationState(out int pquns);
 }

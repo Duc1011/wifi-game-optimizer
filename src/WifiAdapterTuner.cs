@@ -16,13 +16,18 @@ record NicProperty(string Keyword, string DisplayName, string CurrentValue, stri
 record NicRecommendation(string Keyword, string DisplayName, string CurrentValue, string CurrentDisplay,
     string RecommendedValue, string RecommendedDisplay, string Reason, bool AlreadyOptimal);
 
-record NicBackup(Guid AdapterId, string AdapterName, Dictionary<string, string> OriginalValues, bool Verified);
+record NicRscState(bool Ipv4Enabled, bool Ipv6Enabled);
+
+record NicBackup(Guid AdapterId, string AdapterName, Dictionary<string, string> OriginalValues, bool Verified,
+    bool? OrigRscIPv4 = null, bool? OrigRscIPv6 = null, bool AppliedRsc = false);
 
 interface INicPropertyBackend
 {
     NicProperty[] ReadProperties(Guid adapterId);
     Task WriteProperties(Guid adapterId, Dictionary<string, string> values);
     Task<bool> VerifyGatewayReachable(Guid adapterId, string gateway, int timeoutSeconds);
+    NicRscState? ReadRscState(Guid adapterId) => null;
+    Task WriteRscState(Guid adapterId, bool ipv4, bool ipv6) => Task.CompletedTask;
 }
 
 sealed class WifiAdapterTuner
@@ -40,6 +45,16 @@ sealed class WifiAdapterTuner
     public NicBackup? Backup => store.Load<NicBackup>(FileName);
 
     public NicProperty[] Read(Guid adapterId) => backend.ReadProperties(adapterId);
+
+    public bool NeedsRscDisable(Guid adapterId)
+    {
+        try
+        {
+            var rsc = backend.ReadRscState(adapterId);
+            return rsc is { } s && (s.Ipv4Enabled || s.Ipv6Enabled);
+        }
+        catch { return false; }
+    }
 
     public static NicRecommendation[] Recommend(NicProperty[] props)
     {
@@ -120,48 +135,102 @@ sealed class WifiAdapterTuner
     public async Task<int> Apply(WifiAdapter wifi, NicRecommendation[] targets)
     {
         var toApply = targets.Where(t => !t.AlreadyOptimal).ToArray();
-        if (toApply.Length == 0) return 0;
+        NicRscState? rsc = null;
+        try { rsc = backend.ReadRscState(wifi.Id); }
+        catch { rsc = null; }
+        bool needRsc = rsc is { } rs && (rs.Ipv4Enabled || rs.Ipv6Enabled);
 
-        var currentProps = backend.ReadProperties(wifi.Id);
-        var backup = Backup;
-        var origMap = backup != null && backup.AdapterId == wifi.Id
-            ? new Dictionary<string, string>(backup.OriginalValues, StringComparer.OrdinalIgnoreCase)
+        if (toApply.Length == 0 && !needRsc) return 0;
+
+        var previousBackup = Backup;
+        var origMap = previousBackup != null && previousBackup.AdapterId == wifi.Id
+            ? new Dictionary<string, string>(previousBackup.OriginalValues, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         var applyMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var rec in toApply)
+        if (toApply.Length > 0)
         {
-            var cur = currentProps.FirstOrDefault(p => p.Keyword.Equals(rec.Keyword, StringComparison.OrdinalIgnoreCase));
-            if (cur == null) continue;
-            if (!origMap.ContainsKey(cur.Keyword)) origMap[cur.Keyword] = cur.CurrentValue;
-            applyMap[cur.Keyword] = rec.RecommendedValue;
+            var currentProps = backend.ReadProperties(wifi.Id);
+            foreach (var rec in toApply)
+            {
+                var cur = currentProps.FirstOrDefault(p => p.Keyword.Equals(rec.Keyword, StringComparison.OrdinalIgnoreCase));
+                if (cur == null) continue;
+                if (!origMap.ContainsKey(cur.Keyword)) origMap[cur.Keyword] = cur.CurrentValue;
+                applyMap[cur.Keyword] = rec.RecommendedValue;
+            }
         }
-        if (applyMap.Count == 0) throw new InvalidOperationException("Không tìm thấy thông số tương ứng trên Wi-Fi adapter.");
 
-        store.Save(FileName, new NicBackup(wifi.Id, wifi.Name, origMap, false));
-        bool wrote = false;
+        if (toApply.Length > 0 && applyMap.Count == 0 && !needRsc)
+            throw new InvalidOperationException("Không tìm thấy thông số tương ứng trên Wi-Fi adapter.");
+
+        bool sameAdapterBackup = previousBackup != null && previousBackup.AdapterId == wifi.Id;
+        bool prevAppliedRsc = sameAdapterBackup && previousBackup!.AppliedRsc;
+        bool? origRscV4 = prevAppliedRsc ? previousBackup!.OrigRscIPv4 : rsc?.Ipv4Enabled;
+        bool? origRscV6 = prevAppliedRsc ? previousBackup!.OrigRscIPv6 : rsc?.Ipv6Enabled;
+
+        store.Save(FileName, new NicBackup(wifi.Id, wifi.Name, origMap, false,
+            prevAppliedRsc || needRsc ? origRscV4 : null,
+            prevAppliedRsc || needRsc ? origRscV6 : null,
+            prevAppliedRsc || needRsc));
+
+        bool wroteProps = false;
+        bool wroteRsc = false;
         try
         {
-            await backend.WriteProperties(wifi.Id, applyMap);
-            wrote = true;
-            bool reachable = string.IsNullOrEmpty(wifi.Gateway) || await backend.VerifyGatewayReachable(wifi.Id, wifi.Gateway, 15);
+            if (applyMap.Count > 0)
+            {
+                await backend.WriteProperties(wifi.Id, applyMap).ConfigureAwait(false);
+                wroteProps = true;
+            }
+
+            if (needRsc)
+            {
+                try
+                {
+                    await backend.WriteRscState(wifi.Id, false, false).ConfigureAwait(false);
+                    wroteRsc = true;
+                }
+                catch (NotSupportedException)
+                {
+                    wroteRsc = false;
+                }
+            }
+
+            if (!wroteProps && !wroteRsc)
+            {
+                store.Save(FileName, previousBackup);
+                return 0;
+            }
+
+            bool reachable = string.IsNullOrEmpty(wifi.Gateway) ||
+                await backend.VerifyGatewayReachable(wifi.Id, wifi.Gateway, 15).ConfigureAwait(false);
             if (!reachable)
                 throw new InvalidOperationException("Wi-Fi không thông tới Gateway sau khi đổi thông số driver.");
 
-            store.Save(FileName, new NicBackup(wifi.Id, wifi.Name, origMap, true));
-            return applyMap.Count;
+            bool finalAppliedRsc = prevAppliedRsc || wroteRsc;
+            store.Save(FileName, new NicBackup(wifi.Id, wifi.Name, origMap, true,
+                finalAppliedRsc ? origRscV4 : null,
+                finalAppliedRsc ? origRscV6 : null,
+                finalAppliedRsc));
+            return applyMap.Count + (wroteRsc ? 1 : 0);
         }
         catch (Exception ex)
         {
-            if (!wrote)
+            if (!wroteProps && !wroteRsc)
             {
-                store.Save<NicBackup?>(FileName, null);
+                store.Save(FileName, previousBackup);
                 throw;
             }
             try
             {
-                await backend.WriteProperties(wifi.Id, origMap);
-                store.Save<NicBackup?>(FileName, null);
+                if (wroteProps && origMap.Count > 0)
+                    await backend.WriteProperties(wifi.Id, origMap).ConfigureAwait(false);
+                if (wroteRsc && origRscV4 is { } v4 && origRscV6 is { } v6)
+                {
+                    try { await backend.WriteRscState(wifi.Id, v4, v6).ConfigureAwait(false); }
+                    catch (NotSupportedException) { }
+                }
+                store.Save(FileName, previousBackup);
             }
             catch (Exception rb)
             {
@@ -175,8 +244,22 @@ sealed class WifiAdapterTuner
     {
         var backup = Backup;
         if (backup == null) return;
-        await backend.WriteProperties(backup.AdapterId, backup.OriginalValues);
+        if (backup.OriginalValues.Count > 0)
+            await backend.WriteProperties(backup.AdapterId, backup.OriginalValues).ConfigureAwait(false);
+        if (backup.AppliedRsc && backup.OrigRscIPv4 is { } v4 && backup.OrigRscIPv6 is { } v6)
+        {
+            try { await backend.WriteRscState(backup.AdapterId, v4, v6).ConfigureAwait(false); }
+            catch (NotSupportedException) { }
+        }
         store.Save<NicBackup?>(FileName, null);
+    }
+
+    public async Task<string?> RecoverIfPending()
+    {
+        var backup = Backup;
+        if (backup is not { Verified: false }) return null;
+        await Restore().ConfigureAwait(false);
+        return "Đã hoàn tác thay đổi Driver Wi-Fi chưa hoàn tất từ lần chạy trước.";
     }
 }
 
@@ -245,8 +328,82 @@ sealed class WindowsNicPropertyBackend : INicPropertyBackend
         }
         lines.Add("Restart-NetAdapter -Name $a.Name -Confirm:$false");
 
-        await RunPowerShell(string.Join("; ", lines), 35);
+        await RunPowerShell(string.Join("; ", lines), 35).ConfigureAwait(false);
     }
+
+    public NicRscState? ReadRscState(Guid adapterId)
+    {
+        try
+        {
+            string cmd =
+                "$ErrorActionPreference='Stop'; " +
+                $"$a = Get-NetAdapter | Where-Object {{ [guid]$_.InterfaceGuid -eq [guid]'{adapterId:D}' }} | Select-Object -First 1; " +
+                "if (!$a) { return }; " +
+                "$r = Get-NetAdapterRsc -Name $a.Name -ErrorAction Stop | Select-Object -First 1; " +
+                "if ($r) { \"$($r.IPv4Enabled),$($r.IPv6Enabled)\" }";
+            string output = RunPowerShellWithOutput(cmd, 15).GetAwaiter().GetResult().Trim();
+            if (string.IsNullOrWhiteSpace(output)) return null;
+            var parts = output.Split(',', StringSplitOptions.TrimEntries);
+            if (parts.Length >= 2 &&
+                bool.TryParse(parts[0], out bool v4) &&
+                bool.TryParse(parts[1], out bool v6))
+            {
+                return new NicRscState(v4, v6);
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task WriteRscState(Guid adapterId, bool ipv4, bool ipv6)
+    {
+        if (!WifiInfo.IsAdmin)
+            throw new InvalidOperationException("Cần mở ứng dụng với quyền Quản trị (Administrator) để chỉnh RSC trên driver Wi-Fi.");
+
+        var lines = new List<string>
+        {
+            "$ErrorActionPreference='Stop'",
+            $"$a = Get-NetAdapter | Where-Object {{ [guid]$_.InterfaceGuid -eq [guid]'{adapterId:D}' }} | Select-Object -First 1",
+            "if (!$a) { throw 'Không tìm thấy Wi-Fi adapter theo GUID.' }"
+        };
+
+        if (!ipv4 && !ipv6)
+        {
+            lines.Add("Disable-NetAdapterRsc -Name $a.Name -IPv4 -IPv6 -ErrorAction Stop");
+        }
+        else if (ipv4 && ipv6)
+        {
+            lines.Add("Enable-NetAdapterRsc -Name $a.Name -IPv4 -IPv6 -ErrorAction Stop");
+        }
+        else
+        {
+            lines.Add(ipv4
+                ? "Enable-NetAdapterRsc -Name $a.Name -IPv4 -ErrorAction Stop"
+                : "Disable-NetAdapterRsc -Name $a.Name -IPv4 -ErrorAction Stop");
+            lines.Add(ipv6
+                ? "Enable-NetAdapterRsc -Name $a.Name -IPv6 -ErrorAction Stop"
+                : "Disable-NetAdapterRsc -Name $a.Name -IPv6 -ErrorAction Stop");
+        }
+
+        try
+        {
+            await RunPowerShell(string.Join("; ", lines), 20).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex) when (IsRscUnsupported(ex.Message))
+        {
+            throw new NotSupportedException("Adapter không hỗ trợ cấu hình RSC.", ex);
+        }
+    }
+
+    static bool IsRscUnsupported(string message) =>
+        message.Contains("not supported", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("notsupported", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("không hỗ trợ", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("0x8004100c", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("invalid class", StringComparison.OrdinalIgnoreCase);
 
     public async Task<bool> VerifyGatewayReachable(Guid adapterId, string gateway, int timeoutSeconds)
     {
@@ -257,13 +414,13 @@ sealed class WindowsNicPropertyBackend : INicPropertyBackend
             var wifi = WifiInfo.FindWifi();
             if (wifi != null && wifi.Id == adapterId && WifiInfo.PingGateway(wifi.Address, gateway))
                 return true;
-            await Task.Delay(1000);
+            await Task.Delay(1000).ConfigureAwait(false);
         }
         return false;
     }
 
     internal static async Task RunPowerShell(string command, int timeoutSec) =>
-        await RunPowerShellWithOutput(command, timeoutSec);
+        await RunPowerShellWithOutput(command, timeoutSec).ConfigureAwait(false);
 
     internal static async Task<string> RunPowerShellWithOutput(string command, int timeoutSec)
     {
@@ -284,15 +441,15 @@ sealed class WindowsNicPropertyBackend : INicPropertyBackend
         var outTask = proc.StandardOutput.ReadToEndAsync();
         var errTask = proc.StandardError.ReadToEndAsync();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
-        try { await proc.WaitForExitAsync(cts.Token); }
+        try { await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false); }
         catch (OperationCanceledException)
         {
             if (!proc.HasExited) proc.Kill();
-            await proc.WaitForExitAsync();
+            await proc.WaitForExitAsync().ConfigureAwait(false);
             throw new InvalidOperationException("Lệnh cấu hình Windows xử lý quá lâu.");
         }
-        string stdout = await outTask;
-        string stderr = await errTask;
+        string stdout = await outTask.ConfigureAwait(false);
+        string stderr = await errTask.ConfigureAwait(false);
         if (proc.ExitCode != 0)
             throw new InvalidOperationException(CleanPowerShellError(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr));
         return stdout;

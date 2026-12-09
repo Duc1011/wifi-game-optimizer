@@ -39,31 +39,7 @@
 
 ---
 
-## 3. Bảng đối chiếu 17/17 ý tưởng (`v1.0` → `v1.1`)
-
-| # | Ý tưởng (Nhóm) | Trạng thái ở `v1.1` | Vị trí mã nguồn | Ghi chú kỹ thuật & phạm vi |
-| --- | --- | --- | --- | --- |
-| **1** | Tắt `PCIe ASPM = Off` theo phiên (G1) | **Đã triển khai** | `src/WifiGameMode.cs` | Dùng `powrprof.dll` (`501a4d13-...` / `ee12f906-...`) tắt `0/0` khi bật phiên, tự hoàn nguyên khi tắt/crash; 0 lần restart card. |
-| **2** | Cắt 80–90% tải nền khi ẩn khay (G1) | **Đã triển khai** | `src/StateStore.cs`, `src/MainForm.cs` | Cache JSON theo `(File, Type)` trong RAM; bỏ `RefreshState()` khi ẩn khay; cache `NicTuner.Read`; giãn nhịp ping Gateway 4 nhịp (~14s) khi idle. |
-| **3** | Vá deadlock đóng app & tối ưu tắt máy (G1) | **Đã triển khai** | `src/MainForm.cs`, `src/OptimizerOrchestrator.cs`, `src/GameQos.cs`, `src/BackgroundThrottle.cs`, `src/WifiAdapterTuner.cs` | Thêm `.ConfigureAwait(false)` toàn bộ backend; `CleanupTransientSync()` chạy off-context timeout 8s; `OnSessionEnding` chỉ gọi P/Invoke & `netsh` đồng bộ (không PowerShell). |
-| **4** | Chặn restart card khi Game/GearUP chạy (G1) | **Đã triển khai** | `src/OptimizerOrchestrator.cs`, `src/MainForm.cs` | `allowAdapterRestart = false` khi `fromAuto` hoặc `GearUP Boosting` hoặc `GameRunning`; bỏ qua cả `NicTuner.Apply` lẫn `WriteRscState`. |
-| **5** | Tự phục hồi `WLAN handle` sau Sleep/Reconnect (G1) | **Đã triển khai** | `src/WifiGameMode.cs`, `src/MainForm.cs` | `WifiGameMode.EnsureApplied()` + `PowerModeChanged (Resume)` + `WlanNotificationWatcher`. |
-| **6** | Sửa vòng lặp NLA & gộp batch DSCP+Throttle (G1) | **Đã triển khai** | `src/GameQos.cs`, `src/BackgroundThrottle.cs`, `src/OptimizerOrchestrator.cs` | Sửa `IsAlreadyApplied` kiểm tra `"ActiveStore"`; `SyncActiveState()` xóa `qos-backup.json` & giữ `nla-backup.json` không xóa registry; `ApplyCombinedSessionAsync` gộp 1 PowerShell batch. |
-| **7** | Tắt Wi-Fi WDI RSC (`Disable-NetAdapterRsc`) (G2) | **Đã triển khai** | `src/WifiAdapterTuner.cs` | Đọc/tắt `IPv4`/`IPv6` RSC lưu vào `nic-backup.json`, hoàn nguyên trong `Restore()`, bỏ qua êm nếu driver không hỗ trợ. |
-| **8** | Vá điểm mù Throttle chiều tải xuống (G2) | **Đã triển khai** | `src/BackgroundThrottle.cs` | Gắn `-DSCPAction 8` (`AC_BK`), loại trừ tất cả Game + `gearup_booster.exe`, thêm Wi-Fi Metered `cost=Fixed` + tạm dừng user `BITS` jobs theo phiên. |
-| **9** | Phân biệt Wi-Fi nội bộ vs GearUP/ISP + IPv6 + DFS (G2) | **Đã triển khai** | `src/WifiInfo.cs`, `src/GearUpMonitor.cs`, `src/MainForm.cs` | `PingGatewayEx` cảnh báo `LocalWifiLag` (`> 40ms` 2 nhịp); `AF_INET6` TCP/UDP; `TunnelStallTracker` (`GetProcessIoCounters`); `WlanNotificationWatcher`. |
-| **10** | Nâng cấp Gợi ý kênh Router (G2) | **Đã triển khai** | `src/WifiChannelAdvisor.cs` | Đọc `IE 11` (QBSS %), `IE 221` (WMM IE), sửa chồng lấn `Band160Group` (`36..64`, `100..128`). |
-| **11** | Vòng đời tự động: Auto-On + Auto-Off 45s (G3) | **Đã triển khai** | `src/MainForm.cs`, `src/StateStore.cs` | Tự bật khi Game/GearUP chạy; tự tắt sau `AutoOffDelaySeconds` (mặc định 45s) khi cả 2 dừng (chỉ đếm khi đã thấy Game/Boost trong phiên). |
-| **12** | Tự khởi động `--tray` + `ONLOGON` Highest + `X` ẩn khay (G3) | **Đã triển khai** | `src/Program.cs`, `src/TaskbarIdentity.cs`, `src/MainForm.cs` | `--tray` ẩn ngay khi mở (vẫn chạy `OnStartup` qua `CreateHandle`/`BeginInvoke`); Scheduled Task XML `HighestAvailable` 0 UAC; `MinimizeToTrayAlways`. |
-| **13** | Tray 1 chạm + Dark Menu + Tạm tắt Throttle + Overlay (G3) | **Đã triển khai** | `src/Theme.cs`, `src/TaskbarIdentity.cs`, `src/MainForm.cs` | Bỏ `ShowFromTray()` khi bấm bật/tắt ở tray; menu `"Tạm tắt giới hạn tải nền"`; `DarkMenuRenderer`; `DWMWA_USE_IMMERSIVE_DARK_MODE`; `ITaskbarList3::SetOverlayIcon`. |
-| **14** | Thông báo thông minh cho Fullscreen (G3) | **Đã triển khai** | `src/NotificationService.cs`, `src/MainForm.cs` | 3 chế độ (`All`/`ErrorsOnly`/`Off`); `SHQueryUserNotificationState` + âm báo nhẹ; click `gearup_remind` bật tối ưu; gộp tip đóng cửa sổ qua `NotificationService`. |
-| **15** | Multi-game + Cửa sổ đang chạy + `⚙ Cài đặt` + GearUP action (G3) | **Chọn lọc (Có giới hạn)** | `src/MainForm.cs` | **Đưa vào:** Nhiều `.exe`, `"Chọn từ cửa sổ đang chạy"`, gom `⚙` lên Header, nút `"Tối ưu ngay"` trên `gearUpBar`, `ToolTip`, `NumericUpDown`. **Hoãn/Bỏ:** Không thêm tab, không nới chiều cao cửa sổ, không làm profile riêng từng game để giữ giao diện 1 màn hình tối giản. |
-| **16** | Đóng gói gọn (`Launcher.cs`, `--exit-graceful`) + 4 edge cases (G4) | **Đã triển khai** | `tools/Launcher.cs`, `WiFiGameOptimizer.csproj`, `build.ps1`, `Install-App.ps1`, `Uninstall-App.ps1`, `src/Program.cs`, `src/GearUpMonitor.cs`, `src/WifiAdapterTuner.cs` | `Launcher.cs` thoát sớm chế độ GUI; thống nhất `net8.0-windows`; retry `ERROR_INSUFFICIENT_BUFFER (122)`; giữ `nic-backup.json` khi `!wrote`; `--relaunch` mutex wait; xoay vòng `error.log` 256 KB. |
-| **17** | Chính sách Anti-Placebo bắt buộc (G4) | **Bắt buộc (P0)** | Toàn bộ `src/` & `tests/` | Cấm DNS, `TcpAckFrequency`, `TCPNoDelay`, `NetworkThrottlingIndex`, `SystemResponsiveness`, `netsh int tcp`, và tệp `.jsonl`. |
-
----
-
-## 4. Cấu trúc dự án
+## 3. Cấu trúc dự án
 
 ```text
 C:\Wififix\
@@ -114,7 +90,7 @@ C:\Wififix\
 
 ---
 
-## 5. Build, Cài đặt & Kiểm thử
+## 4. Build, Cài đặt & Kiểm thử
 
 ### Build & Chạy kiểm thử trên máy có .NET 8 Desktop Runtime + VS BuildTools (không cần .NET SDK)
 ```powershell

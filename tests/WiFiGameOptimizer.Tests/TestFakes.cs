@@ -25,19 +25,56 @@ internal static class TestPaths
 
 internal sealed class TestWifiRuntimeBackend(Guid adapter) : IWifiRuntimeBackend
 {
+    internal sealed class Plan
+    {
+        public uint AcPower = 2, DcPower = 3, AcAspm = 1, DcAspm = 2;
+    }
+
     public bool? BackgroundScan { get; set; } = true;
     public bool? MediaStreaming { get; set; } = false;
-    public uint AcPower { get; set; } = 2;
-    public uint DcPower { get; set; } = 3;
-    public uint AcAspm { get; set; } = 1;
-    public uint DcAspm { get; set; } = 2;
     public bool AspmSupported { get; set; } = true;
     public bool AspmWriteReturnsFalse { get; set; }
     public bool FailPowerVerify { get; set; }
     public bool HandleOpen { get; private set; }
     public int ReleaseCount { get; private set; }
     public int WlanWriteCount { get; private set; }
-    readonly Guid scheme = Guid.NewGuid();
+
+    /// <summary>The plan that existed at construction; AcPower/DcPower/AcAspm/DcAspm read and write this plan.</summary>
+    public Guid PrimaryScheme { get; } = Guid.NewGuid();
+    /// <summary>The plan Windows treats as active. Only tests change it (as another app switching plans would).</summary>
+    public Guid ActiveScheme { get; set; }
+    readonly Dictionary<Guid, Plan> plans = new();
+
+    Plan Primary
+    {
+        get
+        {
+            if (!plans.TryGetValue(PrimaryScheme, out var p))
+            {
+                p = new Plan();
+                plans[PrimaryScheme] = p;
+                if (ActiveScheme == Guid.Empty) ActiveScheme = PrimaryScheme;
+            }
+            return p;
+        }
+    }
+
+    public uint AcPower { get => Primary.AcPower; set => Primary.AcPower = value; }
+    public uint DcPower { get => Primary.DcPower; set => Primary.DcPower = value; }
+    public uint AcAspm { get => Primary.AcAspm; set => Primary.AcAspm = value; }
+    public uint DcAspm { get => Primary.DcAspm; set => Primary.DcAspm = value; }
+
+    public Plan AddPlan(Guid scheme, uint acPower, uint dcPower, uint acAspm, uint dcAspm)
+    {
+        _ = Primary;
+        var p = new Plan { AcPower = acPower, DcPower = dcPower, AcAspm = acAspm, DcAspm = dcAspm };
+        plans[scheme] = p;
+        return p;
+    }
+
+    public Plan PlanOf(Guid scheme) => plans[scheme];
+
+    Plan ActivePlan { get { _ = Primary; return plans[ActiveScheme]; } }
 
     public bool? ReadWlanBool(Guid id, int opcode, out uint error)
     {
@@ -62,25 +99,48 @@ internal sealed class TestWifiRuntimeBackend(Guid adapter) : IWifiRuntimeBackend
         ReleaseCount++;
     }
 
-    public (Guid Scheme, uint Ac, uint Dc)? ReadWifiPowerPlan() => (scheme, AcPower, DcPower);
+    public (Guid Scheme, uint Ac, uint Dc)? ReadWifiPowerPlan()
+    {
+        var p = ActivePlan;
+        return (ActiveScheme, p.AcPower, p.DcPower);
+    }
+
+    public (uint Ac, uint Dc)? ReadWifiPowerPlanFor(Guid scheme)
+    {
+        _ = Primary;
+        return plans.TryGetValue(scheme, out var p) ? (p.AcPower, p.DcPower) : null;
+    }
 
     public bool WriteWifiPowerPlan(Guid s, uint ac, uint dc)
     {
-        if (s != scheme) return false;
+        _ = Primary;
+        if (!plans.TryGetValue(s, out var p)) return false;
         if (FailPowerVerify) return true;
-        AcPower = ac;
-        DcPower = dc;
+        p.AcPower = ac;
+        p.DcPower = dc;
         return true;
     }
 
-    public (Guid Scheme, uint Ac, uint Dc)? ReadPcieAspm() =>
-        AspmSupported ? (scheme, AcAspm, DcAspm) : null;
+    public (Guid Scheme, uint Ac, uint Dc)? ReadPcieAspm()
+    {
+        if (!AspmSupported) return null;
+        var p = ActivePlan;
+        return (ActiveScheme, p.AcAspm, p.DcAspm);
+    }
+
+    public (uint Ac, uint Dc)? ReadPcieAspmFor(Guid scheme)
+    {
+        _ = Primary;
+        if (!AspmSupported) return null;
+        return plans.TryGetValue(scheme, out var p) ? (p.AcAspm, p.DcAspm) : null;
+    }
 
     public bool WritePcieAspm(Guid s, uint ac, uint dc)
     {
-        if (!AspmSupported || AspmWriteReturnsFalse || s != scheme) return false;
-        AcAspm = ac;
-        DcAspm = dc;
+        _ = Primary;
+        if (!AspmSupported || AspmWriteReturnsFalse || !plans.TryGetValue(s, out var p)) return false;
+        p.AcAspm = ac;
+        p.DcAspm = dc;
         return true;
     }
 }

@@ -21,6 +21,7 @@
 1. **Wi-Fi Game Mode (`src/WifiGameMode.cs`):**
    - Tắt quét nền Wi-Fi & bật Media Streaming qua `wlanapi.dll` (giữ client handle mở suốt phiên, tự phục hồi handle sau Sleep/Resume hoặc Wi-Fi reconnect via `EnsureApplied`).
    - Đặt Power Plan Wi-Fi = **Max Perf** và tắt **PCIe ASPM (`0/0`)** theo phiên qua `powrprof.dll` (tránh micro-stutter 20–200ms trên RTL8852BE, tự hoàn nguyên khi tắt/thoát/crash).
+   - **Chung sống với app khác (1-Click Gaming Optimizer, Windows, tool hãng):** trong suốt phiên, cứ 3,5 giây giữ Wi-Fi = Max Perf và ASPM = Off trên **power plan đang dùng** (đổi plan giữa trận thì plan mới cũng được giữ). Không bao giờ tự kích hoạt lại plan cũ. Khi hoàn nguyên chỉ trả lại giá trị WiFiFix còn đang giữ; giá trị app khác đổi sau đó được giữ nguyên. App khác đổi cùng một mục quá 3 lần trong phiên thì WiFiFix nhường, không giành nhau.
 2. **Tối ưu Driver Wi-Fi & Tắt WDI RSC (`src/WifiAdapterTuner.cs`):**
    - Chỉnh `Ndi\params` (Realtek/Intel/MediaTek/Qualcomm) + tắt Wi-Fi WDI RSC (`Disable-NetAdapterRsc -IPv4 -IPv6`), kiểm tra Gateway 15s và bảo toàn `nic-backup.json` cũ nếu lỗi trước lúc ghi (`!wrote`).
    - **Chặn rớt trận (`allowAdapterRestart: false`):** Khi Game hoặc GearUP đang chạy (hoặc khi Auto-On), bỏ qua cả chỉnh Driver lẫn RSC để không bao giờ gây `Restart-NetAdapter` giữa trận.

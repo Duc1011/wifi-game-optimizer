@@ -937,6 +937,15 @@ sealed class MainForm : Form
                 }
                 else if (orchestrator.IsSessionActive)
                 {
+                    // Hold Wi-Fi power = Max Perf / PCIe ASPM = Off for the whole session, even if another app
+                    // (1-Click Gaming Optimizer, Windows, a vendor tool) changes them or switches power plan mid-game.
+                    if (currentWifi is { } guardWifi && orchestrator.GameMode.Pending?.Active == true)
+                    {
+                        string? guardNote = await Task.Run(() => orchestrator.GameMode.EnsureApplied(guardWifi));
+                        if (!string.IsNullOrEmpty(guardNote))
+                            SetStatus(guardNote, StatusTone.Neutral);
+                    }
+
                     if (st.GameRunning || st.State == GearUpState.Boosting)
                     {
                         sawGameOrBoostInSession = true;

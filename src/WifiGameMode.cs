@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 
 namespace WiFiGameOptimizer;
@@ -7,7 +8,19 @@ namespace WiFiGameOptimizer;
 record WifiGameModeBackup(Guid AdapterId, string AdapterName, bool? OrigBackgroundScan, bool? OrigMediaStreaming,
     Guid? PowerScheme, uint? OrigAcWifiPower, uint? OrigDcWifiPower, bool AppliedBackgroundScan,
     bool AppliedMediaStreaming, bool AppliedPowerPlan, bool Active,
-    uint? OrigAcPcieAspm = null, uint? OrigDcPcieAspm = null, bool AppliedPcieAspm = false);
+    uint? OrigAcPcieAspm = null, uint? OrigDcPcieAspm = null, bool AppliedPcieAspm = false,
+    IReadOnlyList<PowerGuard>? Guards = null);
+
+enum PowerKind { WifiPower, PcieAspm }
+
+/// <summary>
+/// One power-plan setting WiFiFix holds at 0/0 during a session, on one plan.
+/// OrigAc/OrigDc is the value to hand back when the session ends. It follows other apps:
+/// if something else (another optimizer, Windows, a vendor tool) changes the value mid-session,
+/// that new value becomes the one restored, so WiFiFix never undoes another app's change.
+/// </summary>
+record PowerGuard(Guid Scheme, PowerKind Kind, uint OrigAc, uint OrigDc, bool Applied,
+    int Overrides = 0, bool Yielded = false);
 
 record WifiGameModeStatus(bool Active, bool? BackgroundScanEnabled, bool? MediaStreamingMode,
     uint? AcWifiPowerIndex, uint? DcWifiPowerIndex, string Summary);
@@ -18,9 +31,14 @@ interface IWifiRuntimeBackend
     uint WriteWlanBool(Guid adapter, int opcode, bool value);
     void ReleaseSessionHandle();
     (Guid Scheme, uint Ac, uint Dc)? ReadWifiPowerPlan();
+    /// <summary>Writes the values on <paramref name="scheme"/>. Must never switch the active plan.</summary>
     bool WriteWifiPowerPlan(Guid scheme, uint ac, uint dc);
     (Guid Scheme, uint Ac, uint Dc)? ReadPcieAspm() => null;
     bool WritePcieAspm(Guid scheme, uint ac, uint dc) => false;
+    (uint Ac, uint Dc)? ReadWifiPowerPlanFor(Guid scheme) =>
+        ReadWifiPowerPlan() is { } p && p.Scheme == scheme ? (p.Ac, p.Dc) : null;
+    (uint Ac, uint Dc)? ReadPcieAspmFor(Guid scheme) =>
+        ReadPcieAspm() is { } a && a.Scheme == scheme ? (a.Ac, a.Dc) : null;
 }
 
 sealed class WifiGameMode
@@ -33,6 +51,9 @@ sealed class WifiGameMode
 
     readonly StateStore store;
     readonly IWifiRuntimeBackend backend;
+    // Enable / EnsureApplied (3.5 s monitor, thread pool) / Disable (UI, auto-off, exit) must not interleave,
+    // or a late watchdog save could resurrect a session that was just restored.
+    readonly object gate = new();
 
     public WifiGameMode(StateStore store, IWifiRuntimeBackend backend)
     {
@@ -77,6 +98,11 @@ sealed class WifiGameMode
 
     public string Enable(WifiAdapter wifi)
     {
+        lock (gate) return EnableCore(wifi);
+    }
+
+    string EnableCore(WifiAdapter wifi)
+    {
         if (Pending is { Active: true })
             return "Wi-Fi Game Mode đang bật.";
 
@@ -91,6 +117,7 @@ sealed class WifiGameMode
         store.Save(FileName, backup);
 
         var notes = new List<string>();
+        var guards = new List<PowerGuard>();
         bool appliedBg = false, appliedMedia = false, appliedPower = false, appliedAspm = false;
         uint lastWlanErr = 0;
 
@@ -132,13 +159,18 @@ sealed class WifiGameMode
 
             if (power is { } p)
             {
-                if (p.Ac == 0 && p.Dc == 0) notes.Add("Power Wi-Fi đã ở Max Perf");
+                if (p.Ac == 0 && p.Dc == 0)
+                {
+                    notes.Add("Power Wi-Fi đã ở Max Perf");
+                    guards.Add(new(p.Scheme, PowerKind.WifiPower, 0, 0, Applied: false));
+                }
                 else if (backend.WriteWifiPowerPlan(p.Scheme, 0, 0))
                 {
                     var verified = backend.ReadWifiPowerPlan();
                     if (verified is { Ac: 0, Dc: 0 })
                     {
                         appliedPower = true;
+                        guards.Add(new(p.Scheme, PowerKind.WifiPower, p.Ac, p.Dc, Applied: true));
                         notes.Add("Power Wi-Fi = Max Perf");
                     }
                     else throw new InvalidOperationException("Không xác minh được Power Plan Wi-Fi sau khi đổi.");
@@ -148,13 +180,18 @@ sealed class WifiGameMode
 
             if (aspm is { } a)
             {
-                if (a.Ac == 0 && a.Dc == 0) notes.Add("PCIe ASPM đã ở Off");
+                if (a.Ac == 0 && a.Dc == 0)
+                {
+                    notes.Add("PCIe ASPM đã ở Off");
+                    guards.Add(new(a.Scheme, PowerKind.PcieAspm, 0, 0, Applied: false));
+                }
                 else if (backend.WritePcieAspm(a.Scheme, 0, 0))
                 {
                     var verified = backend.ReadPcieAspm();
                     if (verified is { Ac: 0, Dc: 0 })
                     {
                         appliedAspm = true;
+                        guards.Add(new(a.Scheme, PowerKind.PcieAspm, a.Ac, a.Dc, Applied: true));
                         notes.Add("PCIe ASPM = Off");
                     }
                     else
@@ -181,6 +218,7 @@ sealed class WifiGameMode
                 AppliedMediaStreaming = appliedMedia,
                 AppliedPowerPlan = appliedPower,
                 AppliedPcieAspm = appliedAspm,
+                Guards = guards.ToArray(),
                 Active = true
             };
             store.Save(FileName, backup);
@@ -193,7 +231,8 @@ sealed class WifiGameMode
                 AppliedBackgroundScan = appliedBg,
                 AppliedMediaStreaming = appliedMedia,
                 AppliedPowerPlan = appliedPower,
-                AppliedPcieAspm = appliedAspm
+                AppliedPcieAspm = appliedAspm,
+                Guards = guards.ToArray()
             };
             RestoreSnapshot(rollback);
             backend.ReleaseSessionHandle();
@@ -203,6 +242,11 @@ sealed class WifiGameMode
     }
 
     public string? EnsureApplied(WifiAdapter wifi)
+    {
+        lock (gate) return EnsureAppliedCore(wifi);
+    }
+
+    string? EnsureAppliedCore(WifiAdapter wifi)
     {
         var b = Pending;
         if (b is not { Active: true }) return null;
@@ -228,32 +272,113 @@ sealed class WifiGameMode
             }
         }
 
-        if (b.AppliedPowerPlan && b.PowerScheme is { } scheme)
+        var notes = new List<string>();
+        if (reapplied.Count > 0) notes.Add("Đã khôi phục handle Wi-Fi Game Mode: " + string.Join(" · ", reapplied));
+        notes.AddRange(GuardPowerSettings(b));
+        return notes.Count == 0 ? null : string.Join(" · ", notes);
+    }
+
+    /// <summary>Times another app may override a held setting in one session before WiFiFix stops fighting it.</summary>
+    public const int MaxOverridesPerSession = 3;
+
+    /// <summary>
+    /// Keeps Wi-Fi power = Max Perf and PCIe ASPM = Off on the plan that is active right now, for the whole session.
+    /// - Another app changed a held value: its value becomes the restore value, then WiFiFix holds 0/0 again.
+    /// - The active plan changed (another app switched plans): the new plan is adopted with its own restore values.
+    /// - The same setting keeps being overridden: WiFiFix yields instead of fighting in a loop.
+    /// Never switches plans itself.
+    /// </summary>
+    List<string> GuardPowerSettings(WifiGameModeBackup b)
+    {
+        var notes = new List<string>();
+        var guards = GuardsOf(b).ToList();
+        bool changed = false;
+
+        foreach (var kind in new[] { PowerKind.WifiPower, PowerKind.PcieAspm })
         {
-            var p = backend.ReadWifiPowerPlan();
-            if (p is { } cur && (cur.Ac != 0 || cur.Dc != 0))
+            if (!guards.Any(g => g.Kind == kind && !g.Yielded)) continue;
+            if (ReadActive(kind) is not { } cur) continue;
+            if (cur.Ac == 0 && cur.Dc == 0) continue;
+
+            int idx = guards.FindIndex(g => g.Scheme == cur.Scheme && g.Kind == kind);
+            PowerGuard guard;
+            bool adopted = idx < 0;
+            if (adopted)
             {
-                Guid targetScheme = cur.Scheme == scheme ? scheme : cur.Scheme;
-                if (backend.WriteWifiPowerPlan(targetScheme, 0, 0))
-                    reapplied.Add("Power Wi-Fi");
+                guard = new(cur.Scheme, kind, cur.Ac, cur.Dc, Applied: false);
             }
+            else
+            {
+                var old = guards[idx];
+                if (old.Yielded) continue;
+                guard = old with
+                {
+                    OrigAc = cur.Ac != 0 ? cur.Ac : old.OrigAc,
+                    OrigDc = cur.Dc != 0 ? cur.Dc : old.OrigDc,
+                    Overrides = old.Overrides + 1
+                };
+                if (guard.Overrides >= MaxOverridesPerSession)
+                {
+                    guards[idx] = guard with { Yielded = true };
+                    changed = true;
+                    notes.Add($"Có app khác liên tục đổi {Label(kind)} → WiFiFix nhường, không ghi đè nữa");
+                    continue;
+                }
+            }
+
+            if (Write(cur.Scheme, kind, 0, 0) && ReadFor(cur.Scheme, kind) is { Ac: 0, Dc: 0 })
+            {
+                guard = guard with { Applied = true };
+                notes.Add(adopted
+                    ? $"Power plan vừa đổi → giữ {Label(kind)} = {OptimalLabel(kind)} trên plan mới"
+                    : $"App khác vừa đổi {Label(kind)} → giữ {OptimalLabel(kind)} tới hết phiên");
+            }
+            else
+            {
+                guard = guard with { Yielded = true };
+            }
+
+            if (adopted) guards.Add(guard); else guards[idx] = guard;
+            changed = true;
         }
 
-        if (b.AppliedPcieAspm && b.PowerScheme is { } aspmScheme)
-        {
-            var a = backend.ReadPcieAspm();
-            if (a is { } cur && (cur.Ac != 0 || cur.Dc != 0))
-            {
-                Guid targetScheme = cur.Scheme == aspmScheme ? aspmScheme : cur.Scheme;
-                if (backend.WritePcieAspm(targetScheme, 0, 0))
-                    reapplied.Add("PCIe ASPM");
-            }
-        }
+        if (changed) store.Save(FileName, b with { Guards = guards.ToArray() });
+        return notes;
+    }
 
-        return reapplied.Count == 0 ? null : "Đã khôi phục handle Wi-Fi Game Mode: " + string.Join(" · ", reapplied);
+    static string Label(PowerKind kind) => kind == PowerKind.WifiPower ? "Power Plan Wi-Fi" : "PCIe ASPM";
+    static string OptimalLabel(PowerKind kind) => kind == PowerKind.WifiPower ? "Max Perf" : "Off";
+
+    (Guid Scheme, uint Ac, uint Dc)? ReadActive(PowerKind kind) =>
+        kind == PowerKind.WifiPower ? backend.ReadWifiPowerPlan() : backend.ReadPcieAspm();
+
+    (uint Ac, uint Dc)? ReadFor(Guid scheme, PowerKind kind) =>
+        kind == PowerKind.WifiPower ? backend.ReadWifiPowerPlanFor(scheme) : backend.ReadPcieAspmFor(scheme);
+
+    bool Write(Guid scheme, PowerKind kind, uint ac, uint dc) =>
+        kind == PowerKind.WifiPower ? backend.WriteWifiPowerPlan(scheme, ac, dc) : backend.WritePcieAspm(scheme, ac, dc);
+
+    /// <summary>Guards of a session; backups written by v1.1 (no Guards field) are converted from their legacy fields.</summary>
+    static IEnumerable<PowerGuard> GuardsOf(WifiGameModeBackup b)
+    {
+        if (b.Guards != null) return b.Guards;
+        var legacy = new List<PowerGuard>();
+        if (b.PowerScheme is { } scheme)
+        {
+            if (b.OrigAcWifiPower is { } ac && b.OrigDcWifiPower is { } dc)
+                legacy.Add(new(scheme, PowerKind.WifiPower, ac, dc, b.AppliedPowerPlan));
+            if (b.OrigAcPcieAspm is { } aAc && b.OrigDcPcieAspm is { } aDc)
+                legacy.Add(new(scheme, PowerKind.PcieAspm, aAc, aDc, b.AppliedPcieAspm));
+        }
+        return legacy;
     }
 
     public string Disable()
+    {
+        lock (gate) return DisableCore();
+    }
+
+    string DisableCore()
     {
         var backup = Pending;
         if (backup == null)
@@ -288,17 +413,21 @@ sealed class WifiGameMode
             uint err = backend.WriteWlanBool(backup.AdapterId, OpcodeMediaStreaming, backup.OrigMediaStreaming.Value);
             if (err != 0) warnings.Add($"Media Streaming ({err})");
         }
-        if (backup.AppliedPowerPlan && backup.PowerScheme is { } scheme &&
-            backup.OrigAcWifiPower is { } ac && backup.OrigDcWifiPower is { } dc)
+        foreach (var g in GuardsOf(backup))
         {
-            if (!backend.WriteWifiPowerPlan(scheme, ac, dc))
-                warnings.Add("Power Plan Wi-Fi");
-        }
-        if (backup.AppliedPcieAspm && backup.PowerScheme is { } aspmScheme &&
-            backup.OrigAcPcieAspm is { } acAspm && backup.OrigDcPcieAspm is { } dcAspm)
-        {
-            if (!backend.WritePcieAspm(aspmScheme, acAspm, dcAspm))
-                warnings.Add("PCIe ASPM");
+            if (!g.Applied) continue;
+            // Only hand back what WiFiFix still holds: a value that is no longer 0 was changed by
+            // another app after WiFiFix, and stays as that app set it.
+            if (ReadFor(g.Scheme, g.Kind) is not { } cur)
+            {
+                warnings.Add(Label(g.Kind));
+                continue;
+            }
+            uint ac = cur.Ac == 0 ? g.OrigAc : cur.Ac;
+            uint dc = cur.Dc == 0 ? g.OrigDc : cur.Dc;
+            if (ac == cur.Ac && dc == cur.Dc) continue;
+            if (!Write(g.Scheme, g.Kind, ac, dc))
+                warnings.Add(Label(g.Kind));
         }
         return warnings;
     }
@@ -369,20 +498,30 @@ sealed class WindowsWifiRuntimeBackend : IWifiRuntimeBackend
     public (Guid Scheme, uint Ac, uint Dc)? ReadPcieAspm() => ReadPowerSetting(SubPciExpress, PcieAspmSetting);
     public bool WritePcieAspm(Guid scheme, uint ac, uint dc) => WritePowerSetting(scheme, SubPciExpress, PcieAspmSetting, ac, dc);
 
-    static (Guid Scheme, uint Ac, uint Dc)? ReadPowerSetting(Guid subGroup, Guid settingGuid)
+    public (uint Ac, uint Dc)? ReadWifiPowerPlanFor(Guid scheme) => ReadPowerSettingFor(scheme, SubWifi, WifiPowerSetting);
+    public (uint Ac, uint Dc)? ReadPcieAspmFor(Guid scheme) => ReadPowerSettingFor(scheme, SubPciExpress, PcieAspmSetting);
+
+    static Guid? ActiveScheme()
     {
         if (PowerGetActiveScheme(IntPtr.Zero, out IntPtr schemePtr) != 0 || schemePtr == IntPtr.Zero)
             return null;
-        try
-        {
-            var scheme = Marshal.PtrToStructure<Guid>(schemePtr);
-            var sub = subGroup;
-            var setting = settingGuid;
-            if (PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, out uint ac) != 0) return null;
-            if (PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, out uint dc) != 0) return null;
-            return (scheme, ac, dc);
-        }
+        try { return Marshal.PtrToStructure<Guid>(schemePtr); }
         finally { LocalFree(schemePtr); }
+    }
+
+    static (Guid Scheme, uint Ac, uint Dc)? ReadPowerSetting(Guid subGroup, Guid settingGuid)
+    {
+        if (ActiveScheme() is not { } scheme) return null;
+        return ReadPowerSettingFor(scheme, subGroup, settingGuid) is { } v ? (scheme, v.Ac, v.Dc) : null;
+    }
+
+    static (uint Ac, uint Dc)? ReadPowerSettingFor(Guid scheme, Guid subGroup, Guid settingGuid)
+    {
+        var sub = subGroup;
+        var setting = settingGuid;
+        if (PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, out uint ac) != 0) return null;
+        if (PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, out uint dc) != 0) return null;
+        return (ac, dc);
     }
 
     static bool WritePowerSetting(Guid scheme, Guid subGroup, Guid settingGuid, uint ac, uint dc)
@@ -391,7 +530,11 @@ sealed class WindowsWifiRuntimeBackend : IWifiRuntimeBackend
         var setting = settingGuid;
         if (PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, ac) != 0) return false;
         if (PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, dc) != 0) return false;
-        return PowerSetActiveScheme(IntPtr.Zero, ref scheme) == 0;
+        // Re-applying the plan is only needed (and only done) when it is the active one, so the new values take
+        // effect now. Never activate any other plan: that would undo a plan switch made by the user or another app.
+        if (ActiveScheme() is { } active && active == scheme)
+            return PowerSetActiveScheme(IntPtr.Zero, ref scheme) == 0;
+        return true;
     }
 
     [DllImport("wlanapi.dll")] static extern uint WlanOpenHandle(uint version, IntPtr reserved, out uint negotiated, out IntPtr handle);

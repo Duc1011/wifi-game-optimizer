@@ -7,9 +7,9 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Wi-Fi Game Optimizer")]
 [assembly: AssemblyProduct("Wi-Fi Game Optimizer")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyInformationalVersion("1.2.0")]
 
 static class Launcher
 {

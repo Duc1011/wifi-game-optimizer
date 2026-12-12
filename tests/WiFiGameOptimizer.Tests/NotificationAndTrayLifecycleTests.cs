@@ -107,6 +107,6 @@ public sealed class NotificationAndTrayLifecycleTests
 
         Assert.IsTrue(startupInitialized, "MainForm --tray must run OnStartup initialization even when hidden.");
         Assert.IsFalse(visibleDuringRun, "MainForm --tray must remain hidden on initial startup.");
-        StringAssert.Contains(formText, "v1.1");
+        StringAssert.Contains(formText, Program.AppVersion);
     }
 }

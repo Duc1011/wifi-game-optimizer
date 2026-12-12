@@ -18,7 +18,7 @@ $sdk = & $dotnet --list-sdks | Where-Object { $_ -match '^(8|10)\.' }
 if ($sdk) {
     & $dotnet publish (Join-Path $root 'WiFiGameOptimizer.csproj') -c Release -o $output -r win-x64 --self-contained false
     if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed.' }
-    Write-Output "Built $output\WiFiGameOptimizer.exe (v1.1 · .NET 8 SDK)"
+    Write-Output "Built $output\WiFiGameOptimizer.exe (v1.2 · .NET 8 SDK)"
     return
 }
 
@@ -59,4 +59,4 @@ if ($LASTEXITCODE -ne 0) { throw 'Roslyn build failed.' }
 $legacy = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 & $legacy /nologo /target:winexe /optimize+ /r:System.Windows.Forms.dll "/win32icon:$iconPath" "/win32manifest:$manifestPath" "/out:$output\WiFiGameOptimizer.exe" (Join-Path $root 'tools\Launcher.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed.' }
-Write-Output "Built $output\WiFiGameOptimizer.exe (v1.1 · Windows Desktop .NET 8)"
+Write-Output "Built $output\WiFiGameOptimizer.exe (v1.2 · Windows Desktop .NET 8)"

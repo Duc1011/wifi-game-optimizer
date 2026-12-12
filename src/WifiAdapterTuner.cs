@@ -143,11 +143,15 @@ sealed class WifiAdapterTuner
         if (toApply.Length == 0 && !needRsc) return 0;
 
         var previousBackup = Backup;
-        var origMap = previousBackup != null && previousBackup.AdapterId == wifi.Id
+        if (previousBackup != null && previousBackup.AdapterId != wifi.Id)
+            throw new InvalidOperationException($"Hãy khôi phục Driver Wi-Fi của {previousBackup.AdapterName} trước khi tối ưu adapter khác.");
+
+        var origMap = previousBackup != null
             ? new Dictionary<string, string>(previousBackup.OriginalValues, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         var applyMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var beforeAttempt = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (toApply.Length > 0)
         {
             var currentProps = backend.ReadProperties(wifi.Id);
@@ -156,6 +160,7 @@ sealed class WifiAdapterTuner
                 var cur = currentProps.FirstOrDefault(p => p.Keyword.Equals(rec.Keyword, StringComparison.OrdinalIgnoreCase));
                 if (cur == null) continue;
                 if (!origMap.ContainsKey(cur.Keyword)) origMap[cur.Keyword] = cur.CurrentValue;
+                beforeAttempt[cur.Keyword] = cur.CurrentValue;
                 applyMap[cur.Keyword] = rec.RecommendedValue;
             }
         }
@@ -163,8 +168,7 @@ sealed class WifiAdapterTuner
         if (toApply.Length > 0 && applyMap.Count == 0 && !needRsc)
             throw new InvalidOperationException("Không tìm thấy thông số tương ứng trên Wi-Fi adapter.");
 
-        bool sameAdapterBackup = previousBackup != null && previousBackup.AdapterId == wifi.Id;
-        bool prevAppliedRsc = sameAdapterBackup && previousBackup!.AppliedRsc;
+        bool prevAppliedRsc = previousBackup?.AppliedRsc == true;
         bool? origRscV4 = prevAppliedRsc ? previousBackup!.OrigRscIPv4 : rsc?.Ipv4Enabled;
         bool? origRscV6 = prevAppliedRsc ? previousBackup!.OrigRscIPv6 : rsc?.Ipv6Enabled;
 
@@ -175,10 +179,13 @@ sealed class WifiAdapterTuner
 
         bool wroteProps = false;
         bool wroteRsc = false;
+        bool attemptedProps = false;
+        bool attemptedRsc = false;
         try
         {
             if (applyMap.Count > 0)
             {
+                attemptedProps = true;
                 await backend.WriteProperties(wifi.Id, applyMap).ConfigureAwait(false);
                 wroteProps = true;
             }
@@ -187,12 +194,13 @@ sealed class WifiAdapterTuner
             {
                 try
                 {
+                    attemptedRsc = true;
                     await backend.WriteRscState(wifi.Id, false, false).ConfigureAwait(false);
                     wroteRsc = true;
                 }
                 catch (NotSupportedException)
                 {
-                    wroteRsc = false;
+                    attemptedRsc = false;
                 }
             }
 
@@ -216,20 +224,21 @@ sealed class WifiAdapterTuner
         }
         catch (Exception ex)
         {
-            if (!wroteProps && !wroteRsc)
-            {
-                store.Save(FileName, previousBackup);
-                throw;
-            }
             try
             {
-                if (wroteProps && origMap.Count > 0)
-                    await backend.WriteProperties(wifi.Id, origMap).ConfigureAwait(false);
-                if (wroteRsc && origRscV4 is { } v4 && origRscV6 is { } v6)
+                if (attemptedProps)
                 {
-                    try { await backend.WriteRscState(wifi.Id, v4, v6).ConfigureAwait(false); }
-                    catch (NotSupportedException) { }
+                    var observed = backend.ReadProperties(wifi.Id)
+                        .ToDictionary(p => p.Keyword, p => p.CurrentValue, StringComparer.OrdinalIgnoreCase);
+                    var undo = beforeAttempt.Where(p => !observed.TryGetValue(p.Key, out string? value) || value != p.Value)
+                        .ToDictionary(StringComparer.OrdinalIgnoreCase);
+                    if (undo.Count > 0)
+                        await backend.WriteProperties(wifi.Id, undo).ConfigureAwait(false);
                 }
+
+                if (attemptedRsc && rsc is { } beforeRsc && backend.ReadRscState(wifi.Id) != beforeRsc)
+                    await backend.WriteRscState(wifi.Id, beforeRsc.Ipv4Enabled, beforeRsc.Ipv6Enabled).ConfigureAwait(false);
+
                 store.Save(FileName, previousBackup);
             }
             catch (Exception rb)
@@ -245,12 +254,13 @@ sealed class WifiAdapterTuner
         var backup = Backup;
         if (backup == null) return;
         if (backup.OriginalValues.Count > 0)
-            await backend.WriteProperties(backup.AdapterId, backup.OriginalValues).ConfigureAwait(false);
-        if (backup.AppliedRsc && backup.OrigRscIPv4 is { } v4 && backup.OrigRscIPv6 is { } v6)
         {
-            try { await backend.WriteRscState(backup.AdapterId, v4, v6).ConfigureAwait(false); }
-            catch (NotSupportedException) { }
+            await backend.WriteProperties(backup.AdapterId, backup.OriginalValues).ConfigureAwait(false);
+            if (backup.AppliedRsc)
+                store.Save(FileName, backup with { OriginalValues = new(), Verified = false });
         }
+        if (backup.AppliedRsc && backup.OrigRscIPv4 is { } v4 && backup.OrigRscIPv6 is { } v6)
+            await backend.WriteRscState(backup.AdapterId, v4, v6).ConfigureAwait(false);
         store.Save<NicBackup?>(FileName, null);
     }
 

@@ -10,10 +10,10 @@ $requiredFiles = @('WiFiGameOptimizer.exe', 'WiFiGameOptimizer.dll', 'WiFiGameOp
 $missingArtifacts = @($requiredFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $buildDir $_)) })
 
 if (-not $SkipBuild -or $missingArtifacts.Count -gt 0) {
-    Write-Host '1/3 Dang build Wi-Fi Game Optimizer v1.1...' -ForegroundColor Cyan
+    Write-Host '1/3 Dang build Wi-Fi Game Optimizer v1.2...' -ForegroundColor Cyan
     & (Join-Path $root 'build.ps1') -OutputDirectory $buildDir
 } else {
-    Write-Host '1/3 Su dung ban build v1.1 san co trong artifacts\win-x64...' -ForegroundColor Cyan
+    Write-Host '1/3 Su dung ban build v1.2 san co trong artifacts\win-x64...' -ForegroundColor Cyan
 }
 
 function Get-RunningAppProcesses([string[]]$targetDirs) {
@@ -33,7 +33,7 @@ function Get-RunningAppProcesses([string[]]$targetDirs) {
     return $procs
 }
 
-Write-Host "2/3 Dang cai dat v1.1 vao $InstallDir ..." -ForegroundColor Cyan
+Write-Host "2/3 Dang cai dat v1.2 vao $InstallDir ..." -ForegroundColor Cyan
 $installedDll = Join-Path $InstallDir 'WiFiGameOptimizer.dll'
 $exitDll = if (Test-Path -LiteralPath $installedDll) { $installedDll } else { Join-Path $buildDir 'WiFiGameOptimizer.dll' }
 if (Test-Path -LiteralPath $exitDll) {
@@ -80,7 +80,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Khong tao duoc Start Menu shortcut.' }
 if ($LASTEXITCODE -ne 0) { throw 'Khong tao duoc Desktop shortcut.' }
 
 Write-Host ''
-Write-Host 'CAI DAT WI-FI GAME OPTIMIZER v1.1 THANH CONG!' -ForegroundColor Green
+Write-Host 'CAI DAT WI-FI GAME OPTIMIZER v1.2 THANH CONG!' -ForegroundColor Green
 Write-Host "Thu muc cai dat : $InstallDir"
 if ($createDownloadsLnk) {
     Write-Host "Downloads\Progs : $downloadsProgramsLnk"

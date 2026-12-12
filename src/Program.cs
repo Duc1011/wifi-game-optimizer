@@ -9,7 +9,7 @@ namespace WiFiGameOptimizer;
 
 static class Program
 {
-    internal const string AppVersion = "v1.1";
+    internal const string AppVersion = "v1.2";
     const string WakeEventName = @"Local\WiFiGameOptimizer_Wake";
     const string ExitEventName = @"Local\WiFiGameOptimizer_Exit";
     const string AppMutexName = @"Local\WiFiGameOptimizer_Mutex";

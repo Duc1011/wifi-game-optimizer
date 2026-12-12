@@ -662,14 +662,17 @@ static class Verification
             return Task.CompletedTask;
         }
 
-        public Task<(string? OrigCost, string[] SuspendedBits)> EnableDownloadSuppression(string? profileName)
+        public Task<DownloadSuppressionSnapshot> CaptureDownloadSuppression(string? profileName)
         {
             string? orig = CurrentCost;
-            if (!string.IsNullOrWhiteSpace(orig) && !string.Equals(orig, "Fixed", StringComparison.OrdinalIgnoreCase))
+            return Task.FromResult(new DownloadSuppressionSnapshot(profileName, orig == "Fixed" ? null : orig, SuspendedBits));
+        }
+
+        public Task EnableDownloadSuppression(DownloadSuppressionSnapshot snapshot)
+        {
+            if (snapshot.OriginalCost != null)
                 CurrentCost = "Fixed";
-            else
-                orig = null;
-            return Task.FromResult((orig, SuspendedBits));
+            return Task.CompletedTask;
         }
 
         public Task DisableDownloadSuppression(string? profileName, string? origCost, string[]? suspendedBits)

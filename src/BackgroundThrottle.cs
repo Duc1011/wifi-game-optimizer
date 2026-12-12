@@ -12,12 +12,18 @@ record BgThrottleRule(string PolicyName, string Executable, int MbpsLimit);
 record BgThrottleBackup(BgThrottleRule[] Rules, bool Active,
     string? MeteredProfileName = null, string? OrigWifiCost = null, bool AppliedMetered = false, string[]? SuspendedBitsIds = null);
 
+record DownloadSuppressionSnapshot(string? ProfileName, string? OriginalCost, string[] BitsIds)
+{
+    public bool HasChanges => OriginalCost != null || BitsIds.Length > 0;
+}
+
 interface IBgThrottleBackend
 {
     Task CreateThrottles(BgThrottleRule[] rules);
     Task RemoveThrottles(string[] policyNames);
-    Task<(string? OrigCost, string[] SuspendedBits)> EnableDownloadSuppression(string? profileName) =>
-        Task.FromResult<(string?, string[])>((null, Array.Empty<string>()));
+    Task<DownloadSuppressionSnapshot> CaptureDownloadSuppression(string? profileName) =>
+        Task.FromResult(new DownloadSuppressionSnapshot(null, null, Array.Empty<string>()));
+    Task EnableDownloadSuppression(DownloadSuppressionSnapshot snapshot) => Task.CompletedTask;
     Task DisableDownloadSuppression(string? profileName, string? origCost, string[]? suspendedBits) =>
         Task.CompletedTask;
 }
@@ -104,12 +110,6 @@ sealed class BackgroundThrottleManager
         var rules = BuildRules(targets, excludedExes);
         if (rules.Length == 0 && !blockBackgroundDownloads) return 0;
 
-        string? resolvedProfile = blockBackgroundDownloads
-            ? (string.IsNullOrWhiteSpace(profileName) && backend is WindowsBgThrottleBackend
-                ? WindowsBgThrottleBackend.ResolveActiveWlanProfileName()
-                : profileName)
-            : null;
-
         if (rules.Length > 0)
             store.Save(FileName, new BgThrottleBackup(rules, false));
 
@@ -118,44 +118,43 @@ sealed class BackgroundThrottleManager
             if (rules.Length > 0)
                 await backend.CreateThrottles(rules).ConfigureAwait(false);
 
-            string? origCost = null;
-            string[] suspendedBits = Array.Empty<string>();
-            if (blockBackgroundDownloads)
-            {
-                try
-                {
-                    (origCost, suspendedBits) = await backend.EnableDownloadSuppression(resolvedProfile).ConfigureAwait(false);
-                }
-                catch
-                {
-                    origCost = null;
-                    suspendedBits = Array.Empty<string>();
-                }
-            }
-
-            bool appliedMetered = !string.IsNullOrWhiteSpace(origCost);
-            if (rules.Length == 0 && !appliedMetered && suspendedBits.Length == 0)
-                return 0;
-
-            store.Save(FileName, new BgThrottleBackup(
-                rules,
-                true,
-                appliedMetered ? resolvedProfile : null,
-                origCost,
-                appliedMetered,
-                suspendedBits.Length > 0 ? suspendedBits : null));
-            return rules.Length;
+            return await FinishSession(rules, blockBackgroundDownloads, profileName).ConfigureAwait(false);
         }
-        catch
+        catch (Exception applyError)
         {
-            if (rules.Length > 0)
+            try { await ClearSession().ConfigureAwait(false); }
+            catch (Exception restoreError)
             {
-                try { await backend.RemoveThrottles(rules.Select(r => r.PolicyName).ToArray()).ConfigureAwait(false); }
-                catch { }
+                throw new InvalidOperationException($"{applyError.Message} Cần thử lại khôi phục tải nền: {restoreError.Message}", applyError);
             }
-            store.Save<BgThrottleBackup?>(FileName, null);
             throw;
         }
+    }
+
+    internal async Task<int> FinishSession(BgThrottleRule[] rules, bool blockDownloads, string? profileName = null)
+    {
+        var pending = new BgThrottleBackup(rules, false);
+        if (blockDownloads)
+        {
+            var captured = await backend.CaptureDownloadSuppression(profileName).ConfigureAwait(false);
+            if (captured.HasChanges)
+            {
+                pending = pending with
+                {
+                    MeteredProfileName = captured.ProfileName,
+                    OrigWifiCost = captured.OriginalCost,
+                    AppliedMetered = captured.OriginalCost != null,
+                    SuspendedBitsIds = captured.BitsIds,
+                };
+                store.Save(FileName, pending);
+                await backend.EnableDownloadSuppression(captured).ConfigureAwait(false);
+            }
+        }
+
+        if (rules.Length > 0 || pending.AppliedMetered || pending.SuspendedBitsIds is { Length: > 0 })
+            store.Save(FileName, pending with { Active = true });
+
+        return rules.Length;
     }
 
     public async Task ClearSession()
@@ -168,7 +167,11 @@ sealed class BackgroundThrottleManager
                 throw new InvalidOperationException("Từ chối xóa policy không mang tiền tố WFR_Limit_.");
         }
         if (backup.Rules.Length > 0)
+        {
             await backend.RemoveThrottles(backup.Rules.Select(r => r.PolicyName).ToArray()).ConfigureAwait(false);
+            backup = backup with { Rules = Array.Empty<BgThrottleRule>(), Active = false };
+            store.Save(FileName, backup);
+        }
 
         if (backup.AppliedMetered || backup.SuspendedBitsIds is { Length: > 0 })
         {
@@ -202,11 +205,11 @@ sealed class BackgroundThrottleManager
             !string.IsNullOrWhiteSpace(backup.MeteredProfileName) &&
             !string.IsNullOrWhiteSpace(backup.OrigWifiCost))
         {
-            meteredRestored = WindowsBgThrottleBackend.SetWlanProfileCostSync(backup.MeteredProfileName, backup.OrigWifiCost);
+            meteredRestored = WindowsBgThrottleBackend.RestoreWlanProfileCost(backup.MeteredProfileName, backup.OrigWifiCost);
         }
 
         bool hasBits = backup.SuspendedBitsIds is { Length: > 0 };
-        if (meteredRestored && !hasBits)
+        if (meteredRestored && !hasBits && backup.Rules.Length == 0)
         {
             store.Save<BgThrottleBackup?>(FileName, null);
         }
@@ -214,7 +217,6 @@ sealed class BackgroundThrottleManager
         {
             store.Save(FileName, backup with
             {
-                Rules = Array.Empty<BgThrottleRule>(),
                 Active = false,
                 AppliedMetered = backup.AppliedMetered && !meteredRestored
             });
@@ -267,7 +269,7 @@ sealed class WindowsBgThrottleBackend : IBgThrottleBackend
         await WindowsNicPropertyBackend.RunPowerShell(string.Join("; ", lines), 25).ConfigureAwait(false);
     }
 
-    public async Task<(string? OrigCost, string[] SuspendedBits)> EnableDownloadSuppression(string? profileName)
+    public async Task<DownloadSuppressionSnapshot> CaptureDownloadSuppression(string? profileName)
     {
         string? resolvedProfile = string.IsNullOrWhiteSpace(profileName)
             ? ResolveActiveWlanProfileName()
@@ -278,32 +280,31 @@ sealed class WindowsBgThrottleBackend : IBgThrottleBackend
         {
             string? currentCost = ReadWlanProfileCostSync(resolvedProfile);
             if (!string.IsNullOrWhiteSpace(currentCost) &&
-                !string.Equals(currentCost, "Fixed", StringComparison.OrdinalIgnoreCase) &&
-                SetWlanProfileCostSync(resolvedProfile, "Fixed"))
+                !string.Equals(currentCost, "Fixed", StringComparison.OrdinalIgnoreCase))
             {
                 origCost = currentCost;
             }
         }
 
-        string[] suspendedBits = Array.Empty<string>();
+        string[] bitsIds = Array.Empty<string>();
         if (WifiInfo.IsAdmin)
         {
             try
             {
                 const string bitsCmd =
-                    "$ErrorActionPreference='SilentlyContinue'; " +
+                    "$ErrorActionPreference='Stop'; " +
                     "$svc = Get-Service -Name BITS -ErrorAction SilentlyContinue; " +
                     "if ($svc -and $svc.Status -eq 'Running') { " +
-                    "Import-Module BitsTransfer -ErrorAction SilentlyContinue; " +
+                    "Import-Module BitsTransfer; " +
                     "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; " +
-                    "Get-BitsTransfer -ErrorAction SilentlyContinue | Where-Object { " +
+                    "Get-BitsTransfer | Where-Object { " +
                     "$_.JobState -in @('Transferring','Connecting','Queued') -and " +
                     "$_.OwnerAccount -and $_.OwnerAccount -notmatch '^(NT AUTHORITY|BUILTIN)\\\\' -and " +
                     "$_.OwnerAccount -eq $me " +
-                    "} | ForEach-Object { try { Suspend-BitsTransfer -BitsJob $_ -Confirm:$false -ErrorAction Stop | Out-Null; $_.JobId.ToString() } catch {} } " +
+                    "} | ForEach-Object { $_.JobId.ToString() } " +
                     "}";
                 string output = await WindowsNicPropertyBackend.RunPowerShellWithOutput(bitsCmd, 15).ConfigureAwait(false);
-                suspendedBits = output
+                bitsIds = output
                     .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
                     .Select(s => s.Trim())
                     .Where(s => Guid.TryParse(s, out _))
@@ -312,42 +313,58 @@ sealed class WindowsBgThrottleBackend : IBgThrottleBackend
             }
             catch
             {
-                suspendedBits = Array.Empty<string>();
+                bitsIds = Array.Empty<string>();
             }
         }
 
-        return (origCost, suspendedBits);
+        return new DownloadSuppressionSnapshot(resolvedProfile, origCost, bitsIds);
+    }
+
+    public async Task EnableDownloadSuppression(DownloadSuppressionSnapshot snapshot)
+    {
+        if (snapshot.ProfileName is { } profile && snapshot.OriginalCost is { } originalCost &&
+            string.Equals(ReadWlanProfileCostSync(profile), originalCost, StringComparison.OrdinalIgnoreCase) &&
+            !SetWlanProfileCostSync(profile, "Fixed"))
+            throw new InvalidOperationException("Không bật được giới hạn dữ liệu trên hồ sơ Wi-Fi.");
+
+        await ChangeSavedBitsJobs(snapshot.BitsIds, resume: false).ConfigureAwait(false);
     }
 
     public async Task DisableDownloadSuppression(string? profileName, string? origCost, string[]? suspendedBits)
     {
-        if (!string.IsNullOrWhiteSpace(profileName) && !string.IsNullOrWhiteSpace(origCost))
-            SetWlanProfileCostSync(profileName, origCost);
+        if (!string.IsNullOrWhiteSpace(profileName) && !string.IsNullOrWhiteSpace(origCost) &&
+            !RestoreWlanProfileCost(profileName, origCost))
+            throw new InvalidOperationException("Chưa khôi phục được mức giới hạn dữ liệu của hồ sơ Wi-Fi.");
 
-        if (suspendedBits is { Length: > 0 } && WifiInfo.IsAdmin)
-        {
-            var validIds = suspendedBits
-                .Where(id => Guid.TryParse(id, out _))
-                .Select(id => "'" + Guid.Parse(id).ToString("D") + "'")
-                .ToArray();
-            if (validIds.Length > 0)
-            {
-                try
-                {
-                    string cmd =
-                        "$ErrorActionPreference='SilentlyContinue'; " +
-                        "$svc = Get-Service -Name BITS -ErrorAction SilentlyContinue; " +
-                        "if ($svc -and $svc.Status -eq 'Running') { " +
-                        "Import-Module BitsTransfer -ErrorAction SilentlyContinue; " +
-                        $"$ids = @({string.Join(",", validIds)}); " +
-                        "Get-BitsTransfer -ErrorAction SilentlyContinue | Where-Object { $ids -contains $_.JobId.ToString() } | " +
-                        "ForEach-Object { try { Resume-BitsTransfer -BitsJob $_ -Asynchronous -ErrorAction SilentlyContinue | Out-Null } catch {} } " +
-                        "}";
-                    await WindowsNicPropertyBackend.RunPowerShellWithOutput(cmd, 15).ConfigureAwait(false);
-                }
-                catch { }
-            }
-        }
+        if (suspendedBits is { Length: > 0 })
+            await ChangeSavedBitsJobs(suspendedBits, resume: true).ConfigureAwait(false);
+    }
+
+    internal static bool RestoreWlanProfileCost(string profileName, string originalCost)
+    {
+        var current = ReadWlanProfileCostSync(profileName);
+        return current != null && (!string.Equals(current, "Fixed", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(current, originalCost, StringComparison.OrdinalIgnoreCase)
+            || SetWlanProfileCostSync(profileName, originalCost));
+    }
+
+    static async Task ChangeSavedBitsJobs(string[] ids, bool resume)
+    {
+        if (ids.Length == 0) return;
+        if (!WifiInfo.IsAdmin)
+            throw new InvalidOperationException("Cần quyền Quản trị để xử lý các tác vụ BITS đã lưu.");
+
+        var validIds = ids.Select(id => "'" + Guid.Parse(id).ToString("D") + "'");
+        string stateFilter = resume ? "$_.JobState -eq 'Suspended'" : "$_.JobState -in @('Transferring','Connecting','Queued')";
+        string operation = resume ? "Resume-BitsTransfer -BitsJob $_ -Asynchronous" : "Suspend-BitsTransfer -BitsJob $_ -Confirm:$false";
+        string cmd =
+            "$ErrorActionPreference='Stop'; " +
+            "if ((Get-Service -Name BITS).Status -ne 'Running') { throw 'BITS is not running' }; " +
+            "Import-Module BitsTransfer; " +
+            $"$ids = @({string.Join(",", validIds)}); " +
+            $"Get-BitsTransfer | Where-Object {{ $ids -contains $_.JobId.ToString() -and ({stateFilter}) }} | " +
+            $"ForEach-Object {{ {operation} | Out-Null }}";
+        await WindowsNicPropertyBackend.RunPowerShellWithOutput(cmd, 15).ConfigureAwait(false);
     }
 
     internal static string? ResolveActiveWlanProfileName()

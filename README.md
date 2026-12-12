@@ -1,8 +1,8 @@
-# Wi-Fi Game Optimizer `v1.1`
+# Wi-Fi Game Optimizer `v1.2`
 
 Ứng dụng Windows 10/11 (WinForms .NET 8 / x64, zero NuGet) tối giản **1 màn hình ghim Taskbar — 1 chạm tối ưu mạng Wi-Fi cho chơi game**, tối ưu chuyên sâu cho **Realtek RTL8852BE Wi-Fi 6**, **Where Winds Meet (`wwm.exe`)** và **GearUP Booster** (`gearup_booster.exe` / `gunetfilter`), tuyệt đối **không bloat / không thêm tab đo đạc** và **chống placebo 100%**.
 
-> **Bảo toàn mốc `v1.0`:** Mốc `v1.0` được lưu tại commit `b5f2583` (`git tag -a v1.0 b5f2583`). Bản `v1.1` (`1.1.0`) tương thích ngược hoàn toàn với các tệp cấu hình và sao lưu `v1.0` trong `%LOCALAPPDATA%\WiFiGameOptimizer\`.
+> **Bảo toàn mốc `v1.0`:** Mốc `v1.0` được lưu tại commit `b5f2583` (`git tag -a v1.0 b5f2583`). Bản `v1.2` (`1.2.0`) đọc được các tệp cấu hình và sao lưu từ `v1.0` và `v1.1` trong `%LOCALAPPDATA%\WiFiGameOptimizer\`.
 
 ---
 
@@ -16,12 +16,12 @@
 
 ---
 
-## 2. Tính năng trọng tâm `v1.1`
+## 2. Tính năng trọng tâm `v1.2`
 
 1. **Wi-Fi Game Mode (`src/WifiGameMode.cs`):**
    - Tắt quét nền Wi-Fi & bật Media Streaming qua `wlanapi.dll` (giữ client handle mở suốt phiên, tự phục hồi handle sau Sleep/Resume hoặc Wi-Fi reconnect via `EnsureApplied`).
    - Đặt Power Plan Wi-Fi = **Max Perf** và tắt **PCIe ASPM (`0/0`)** theo phiên qua `powrprof.dll` (tránh micro-stutter 20–200ms trên RTL8852BE, tự hoàn nguyên khi tắt/thoát/crash).
-   - **Chung sống với app khác (1-Click Gaming Optimizer, Windows, tool hãng):** trong suốt phiên, cứ 3,5 giây giữ Wi-Fi = Max Perf và ASPM = Off trên **power plan đang dùng** (đổi plan giữa trận thì plan mới cũng được giữ). Không bao giờ tự kích hoạt lại plan cũ. Khi hoàn nguyên chỉ trả lại giá trị WiFiFix còn đang giữ; giá trị app khác đổi sau đó được giữ nguyên. App khác đổi cùng một mục quá 3 lần trong phiên thì WiFiFix nhường, không giành nhau.
+   - **Chung sống với app khác (1-Click Gaming Optimizer, Windows, tool hãng):** trong suốt phiên, cứ 3,5 giây giữ Wi-Fi = Max Perf và ASPM = Off trên **power plan đang dùng** (đổi plan giữa trận thì plan mới cũng được giữ). Không bao giờ tự kích hoạt lại plan cũ. Khi hoàn nguyên chỉ trả lại giá trị WiFiFix còn đang giữ; giá trị app khác đổi sau đó được giữ nguyên. Khi phát hiện mục trên cùng một plan bị đổi lần thứ ba trong phiên, WiFiFix ngừng giữ mục đó. WiFiFix lưu giá trị gốc trước mỗi lần ghi và giữ lại các mục chưa khôi phục được để thử lại.
 2. **Tối ưu Driver Wi-Fi & Tắt WDI RSC (`src/WifiAdapterTuner.cs`):**
    - Chỉnh `Ndi\params` (Realtek/Intel/MediaTek/Qualcomm) + tắt Wi-Fi WDI RSC (`Disable-NetAdapterRsc -IPv4 -IPv6`), kiểm tra Gateway 15s và bảo toàn `nic-backup.json` cũ nếu lỗi trước lúc ghi (`!wrote`).
    - **Chặn rớt trận (`allowAdapterRestart: false`):** Khi Game hoặc GearUP đang chạy (hoặc khi Auto-On), bỏ qua cả chỉnh Driver lẫn RSC để không bao giờ gây `Restart-NetAdapter` giữa trận.
@@ -45,19 +45,19 @@
 ```text
 C:\Wififix\
 ├── WiFiGameOptimizer.sln                # Solution gồm app chính & bộ test MSTest
-├── WiFiGameOptimizer.csproj             # Dự án chính net8.0-windows (x64, v1.1.0)
+├── WiFiGameOptimizer.csproj             # Dự án chính net8.0-windows (x64, v1.2.0)
 ├── build.ps1                            # Build via .NET 8/10 SDK hoặc fallback Roslyn + .NET 8 Runtime
 ├── Install-App.ps1                      # Cài vào Downloads\Programs\WiFiGameOptimizer + --exit-graceful + shortcuts
 ├── Uninstall-App.ps1                    # Gỡ cài đặt, xóa Scheduled Task & shortcuts
 ├── README.md / STATUS.md
 ├── assets\
 │   ├── app.ico
-│   └── app.manifest                     # v1.1.0.0, requireAdministrator, PerMonitorV2
+│   └── app.manifest                     # v1.2.0.0, requireAdministrator, PerMonitorV2
 ├── tools\
-│   ├── Launcher.cs                      # Native launcher v1.1 (thoát sớm ở GUI mode)
+│   ├── Launcher.cs                      # Native launcher v1.2 (thoát sớm ở GUI mode)
 │   └── MakeIcon.ps1
 ├── src\
-│   ├── AssemblyInfo.cs                  # Metadata 1.1.0 + InternalsVisibleTo("WiFiGameOptimizer.Tests")
+│   ├── AssemblyInfo.cs                  # Metadata 1.2.0 + InternalsVisibleTo("WiFiGameOptimizer.Tests")
 │   ├── Program.cs                       # --tray, --relaunch, --exit-graceful, --check, --ui-check, log rotation
 │   ├── MainForm.cs                      # Giao diện 1 màn hình 560×708, vòng đời Auto-On/Off, Settings dialog
 │   ├── Theme.cs                         # Dark palette, StyledButton, DarkMenuRenderer, Dark Title Bar

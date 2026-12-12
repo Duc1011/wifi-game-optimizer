@@ -32,6 +32,7 @@ sealed class OptimizerOrchestrator
     }
 
     public bool IsSessionActive => GameMode.Pending?.Active == true || Throttle.Current?.Active == true;
+    public bool HasPendingWifiRecovery => GameMode.Pending is { Active: false };
 
     public async Task<OptimizationResult> EnableAll(
         WifiAdapter wifi,
@@ -269,6 +270,22 @@ sealed class OptimizerOrchestrator
 
         progress?.Invoke($"Đang bật DSCP {dscp} + giới hạn {rules.Length} ứng dụng nền…");
 
+        if (Throttle.Current != null)
+        {
+            try { await Throttle.ClearSession().ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                errors.Add("Cần thử lại khôi phục tải nền: " + ex.Message);
+                try
+                {
+                    await Qos.Apply(primaryGame, dscp, extraQosGames).ConfigureAwait(false);
+                    applied.Add($"DSCP {dscp} ({targetLabel})");
+                }
+                catch (Exception qosError) { errors.Add("DSCP: " + qosError.Message); }
+                return;
+            }
+        }
+
         if (Qos.Current != null)
         {
             var old = Qos.Current;
@@ -280,12 +297,6 @@ sealed class OptimizerOrchestrator
             catch { }
             Qos.Store.Save<GameQosBackup?>(GameQos.FileName, null);
         }
-        if (Throttle.Current != null)
-        {
-            try { await Throttle.ClearSession().ConfigureAwait(false); }
-            catch { }
-        }
-
         string[] qosExtraNames = qosEntries.Skip(1).Select(e => e.PolicyName).ToArray();
         string? origNla = Qos.Backend.ReadNlaDisabled();
         bool modifyNla = origNla != "1";
@@ -382,38 +393,18 @@ sealed class OptimizerOrchestrator
 
         if (throttleOk)
         {
-            string? resolvedProfile = blockDownloads
-                ? (Throttle.Backend is WindowsBgThrottleBackend ? WindowsBgThrottleBackend.ResolveActiveWlanProfileName() : null)
-                : null;
-            string? origCost = null;
-            string[] suspendedBits = Array.Empty<string>();
-            if (blockDownloads)
+            try
             {
-                try
-                {
-                    (origCost, suspendedBits) = await Throttle.Backend.EnableDownloadSuppression(resolvedProfile).ConfigureAwait(false);
-                }
-                catch
-                {
-                    origCost = null;
-                    suspendedBits = Array.Empty<string>();
-                }
+                await Throttle.FinishSession(rules, blockDownloads).ConfigureAwait(false);
+                applied.Add($"Giới hạn nền ({rules.Length} app)");
+                return;
             }
-            bool appliedMetered = !string.IsNullOrWhiteSpace(origCost);
-            Throttle.Store.Save(BackgroundThrottleManager.FileName, new BgThrottleBackup(
-                rules,
-                true,
-                appliedMetered ? resolvedProfile : null,
-                origCost,
-                appliedMetered,
-                suspendedBits.Length > 0 ? suspendedBits : null));
-            applied.Add($"Giới hạn nền ({rules.Length} app)");
+            catch (Exception ex) { throttleErr = ex.Message; }
         }
-        else
-        {
-            Throttle.Store.Save<BgThrottleBackup?>(BackgroundThrottleManager.FileName, null);
-            errors.Add("Giới hạn nền: " + (string.IsNullOrWhiteSpace(throttleErr) ? "Không tạo được giới hạn băng thông." : throttleErr));
-        }
+
+        errors.Add("Giới hạn nền: " + (string.IsNullOrWhiteSpace(throttleErr) ? "Không tạo được giới hạn băng thông." : throttleErr));
+        try { await Throttle.ClearSession().ConfigureAwait(false); }
+        catch (Exception ex) { errors.Add("Cần thử lại khôi phục tải nền: " + ex.Message); }
     }
 
     public async Task<string?> SetThrottlePaused(bool paused, OptimizerSettings settings, WifiAdapter? wifi)
@@ -509,7 +500,8 @@ sealed class OptimizerOrchestrator
                 await NicTuner.Restore().ConfigureAwait(false);
                 notes.Add("Đã khôi phục Driver gốc");
             }
-            return notes.Count == 0 ? "Mọi thiết lập đã ở mặc định." : "ĐÃ KHÔI PHỤC GỐC: " + string.Join(" · ", notes);
+            if (notes.Count == 0) return "Mọi thiết lập đã ở mặc định.";
+            return HasPendingWifiRecovery ? string.Join(" · ", notes) : "ĐÃ KHÔI PHỤC GỐC: " + string.Join(" · ", notes);
         }
         finally
         {

@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -82,6 +83,51 @@ public sealed class GameQosAndThrottleTests
         Assert.AreEqual("Unrestricted", backend.CurrentCost);
         Assert.AreEqual(1, backend.DisableSuppressionCount);
         Assert.AreEqual("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", backend.LastResumedBits?[0]);
+    }
+
+    [TestMethod]
+    public async Task BackgroundThrottle_SavesDownloadStateBeforeWriteAndRetainsFailedRestore()
+    {
+        var store = new StateStore(tempDir);
+        var job = Guid.NewGuid().ToString("D");
+        var backend = new TestBgThrottleBackend { SuspendedBits = new[] { job }, ThrowOnDisableSuppression = true };
+        var throttle = new BackgroundThrottleManager(store, backend);
+        bool savedBeforeWrite = false;
+        backend.OnEnableSuppression = () =>
+        {
+            var pending = new StateStore(tempDir).Load<BgThrottleBackup>(BackgroundThrottleManager.FileName);
+            savedBeforeWrite = pending?.AppliedMetered == true && pending.OrigWifiCost == "Unrestricted"
+                && pending.SuspendedBitsIds?.Single() == job;
+            throw new InvalidOperationException("Simulated partially applied suppression");
+        };
+
+        await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => throttle.ApplyForSession(
+            new[] { ("chrome.exe", 3) }, profileName: "Wi-Fi"));
+        Assert.IsTrue(savedBeforeWrite);
+        Assert.AreEqual(0, throttle.Current!.Rules.Length);
+        Assert.AreEqual(job, throttle.Current.SuspendedBitsIds!.Single());
+        Assert.AreEqual(1, backend.RemoveBatchCount);
+
+        backend.ThrowOnDisableSuppression = false;
+        await throttle.RecoverIfPending();
+        Assert.AreEqual("Unrestricted", backend.CurrentCost);
+        Assert.AreEqual(job, backend.LastResumedBits!.Single());
+        Assert.AreEqual(1, backend.RemoveBatchCount);
+        Assert.IsNull(throttle.Current);
+    }
+
+    [TestMethod]
+    public void BackgroundThrottle_SessionEndingPreservesUnremovedPolicies()
+    {
+        var store = new StateStore(tempDir);
+        var rule = new BgThrottleRule("WFR_Limit_chromeexe", "chrome.exe", 3);
+        store.Save(BackgroundThrottleManager.FileName, new BgThrottleBackup(new[] { rule }, true));
+        var throttle = new BackgroundThrottleManager(store, new TestBgThrottleBackend());
+
+        throttle.RestoreMeteredSync();
+
+        Assert.AreEqual(rule, throttle.Current!.Rules.Single());
+        Assert.IsFalse(throttle.Current.Active);
     }
 
     [TestMethod]

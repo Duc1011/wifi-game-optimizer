@@ -82,7 +82,7 @@ $references = Get-ChildItem $core.FullName, $desktop.FullName -Filter '*.dll' | 
 
 $testSources = Get-ChildItem -Path $testProjectDir -Filter '*.cs' -Recurse |
     Where-Object {
-        $_.FullName -notmatch '[\\/](bin|obj)[\\/]'
+        $_.FullName.Substring($testProjectDir.Length) -notmatch '[\\/](bin|obj)[\\/]'
     } |
     Select-Object -ExpandProperty FullName
 

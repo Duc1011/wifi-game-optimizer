@@ -172,7 +172,7 @@ sealed class MainForm : Form
         root.RowStyles.Add(new(SizeType.AutoSize)); // Footer buttons
         root.RowStyles.Add(new(SizeType.Absolute, 42)); // Status line
 
-        // 1. Header (508px inner width — compact v1.1 tag + admin badge + elevate + gear settings)
+        // 1. Header (508px inner width — compact version tag + admin badge + elevate + gear settings)
         var header = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, Margin = new(0, 0, 0, 10) };
         header.ColumnStyles.Add(new(SizeType.Percent, 100));
         header.ColumnStyles.Add(new(SizeType.AutoSize));
@@ -475,7 +475,10 @@ sealed class MainForm : Form
         try
         {
             if (await orchestrator.RecoverCrashBackups() is { } recovered)
-                SetStatus("Đã khôi phục tự động sau lần chạy trước: " + recovered, StatusTone.Neutral);
+            {
+                lastOptHasError = orchestrator.HasPendingWifiRecovery;
+                SetStatus(recovered, lastOptHasError ? StatusTone.Error : StatusTone.Neutral);
+            }
             if (WifiInfo.IsAdmin)
                 await orchestrator.Qos.SyncActiveState();
 
@@ -515,7 +518,7 @@ sealed class MainForm : Form
 
             bool wantBoostAuto = settings.AutoOptimizeOnGearUp && latestGearUp.State == GearUpState.Boosting;
             bool wantGameAuto = settings.AutoOptimizeOnGame && latestGearUp.GameRunning;
-            if (!orchestrator.IsSessionActive &&
+            if (!orchestrator.IsSessionActive && !orchestrator.HasPendingWifiRecovery &&
                 (wantBoostAuto || wantGameAuto) &&
                 WifiInfo.IsAdmin &&
                 currentWifi != null)
@@ -611,13 +614,16 @@ sealed class MainForm : Form
         subBgThrottle.Text = settings.ThrottleApps;
 
         bool active = orchestrator.IsSessionActive;
-        heroBtn.Text = active ? "ĐANG TỐI ƯU · BẤM ĐỂ TẮT & KHÔI PHỤC" : "BẬT TỐI ƯU WI-FI CHO GAME";
+        bool pendingRecovery = orchestrator.HasPendingWifiRecovery;
+        heroBtn.Text = active ? "ĐANG TỐI ƯU · BẤM ĐỂ TẮT & KHÔI PHỤC"
+            : pendingRecovery ? "THỬ KHÔI PHỤC PHIÊN TRƯỚC" : "BẬT TỐI ƯU WI-FI CHO GAME";
         UpdateTrayAndTaskbarStatus();
 
         bool canAct = !busy && !closing;
-        heroBtn.Enabled = canAct && currentWifi != null;
+        heroBtn.Enabled = canAct && (currentWifi != null || active || pendingRecovery);
         Theme.StyleButton(heroBtn, active ? Theme.Green : Theme.Accent, Theme.Base);
-        restoreAllBtn.Enabled = canAct && (active || orchestrator.NicTuner.Backup != null || orchestrator.Qos.Current != null);
+        restoreAllBtn.Enabled = canAct && (active || pendingRecovery || orchestrator.NicTuner.Backup != null
+            || orchestrator.Qos.Current != null || orchestrator.Qos.PendingNla != null);
         channelGuideBtn.Enabled = canAct && currentWifi != null;
         dfsChannelBtn.Enabled = canAct && currentWifi != null;
         driverDetailBtn.Enabled = canAct && cachedNicRecs.Length > 0;
@@ -644,7 +650,8 @@ sealed class MainForm : Form
         var st = latestGearUp;
 
         if (trayToggleItem != null)
-            trayToggleItem.Text = active ? "Tắt tối ưu & Khôi phục" : "Bật tối ưu Wi-Fi ngay";
+            trayToggleItem.Text = active ? "Tắt tối ưu & Khôi phục"
+                : orchestrator.HasPendingWifiRecovery ? "Thử khôi phục phiên trước" : "Bật tối ưu Wi-Fi ngay";
         if (trayPauseThrottleItem != null)
         {
             trayPauseThrottleItem.Enabled = active && !busy && !closing;
@@ -734,7 +741,7 @@ sealed class MainForm : Form
 
     async Task ToggleOptimization(bool fromAuto = false)
     {
-        if (orchestrator.IsSessionActive)
+        if (orchestrator.IsSessionActive || orchestrator.HasPendingWifiRecovery)
         {
             if (latestGearUp?.State == GearUpState.Boosting || latestGearUp?.GameRunning == true)
                 userDisabledDuringSession = true;
@@ -742,8 +749,7 @@ sealed class MainForm : Form
             idleSinceUtc = null;
             lastOptHasError = false;
             string msg = await orchestrator.DisableSession(p => SetStatus(p, StatusTone.Neutral));
-            SetStatus(msg, StatusTone.Neutral);
-            notifier?.Notify("opt_off", "Đã tắt tối ưu Wi-Fi", msg, ToolTipIcon.Info, 10);
+            ShowRestoreResult("opt_off", "Đã tắt tối ưu Wi-Fi", msg);
             return;
         }
 
@@ -791,9 +797,8 @@ sealed class MainForm : Form
         if (!orchestrator.IsSessionActive) return;
         lastOptHasError = false;
         string msg = await orchestrator.DisableSession(p => SetStatus(p, StatusTone.Neutral));
-        SetStatus("Tự tắt khi nghỉ game: " + msg, StatusTone.Neutral);
-        notifier?.Notify("auto_off", "Đã tự tắt tối ưu Wi-Fi",
-            $"Game & GearUP đã dừng {delaySec}s — đã khôi phục trạng thái phiên.", ToolTipIcon.Info, 15);
+        ShowRestoreResult("auto_off", "Đã tự tắt tối ưu Wi-Fi",
+            $"Game & GearUP đã dừng {delaySec}s. " + msg);
     }
 
     async Task ConfirmAndRestoreAll()
@@ -809,7 +814,8 @@ sealed class MainForm : Form
         finally { modalDepth--; }
 
         if (answer != DialogResult.Yes) return;
-        if (!WifiInfo.IsAdmin && (orchestrator.NicTuner.Backup != null || orchestrator.Qos.Current != null || orchestrator.Throttle.Current != null))
+        if (!WifiInfo.IsAdmin && (orchestrator.NicTuner.Backup != null || orchestrator.Qos.Current != null
+            || orchestrator.Qos.PendingNla != null || orchestrator.Throttle.Current != null))
             throw new InvalidOperationException("Cần quyền Quản trị để gỡ Driver/QoS. Hãy bấm 'Nâng quyền' ở góc trên.");
 
         if (latestGearUp?.State == GearUpState.Boosting || latestGearUp?.GameRunning == true)
@@ -820,8 +826,15 @@ sealed class MainForm : Form
         nextRefreshForceNic = true;
 
         string msg = await orchestrator.RestoreAllDefaults(p => SetStatus(p, StatusTone.Neutral));
-        SetStatus(msg, StatusTone.Neutral);
-        notifier?.Notify("opt_restore", "Đã khôi phục tất cả mặc định", msg, ToolTipIcon.Info, 10);
+        ShowRestoreResult("opt_restore", "Đã khôi phục tất cả mặc định", msg);
+    }
+
+    void ShowRestoreResult(string key, string successTitle, string message)
+    {
+        lastOptHasError = orchestrator.HasPendingWifiRecovery;
+        SetStatus(message, lastOptHasError ? StatusTone.Error : StatusTone.Neutral);
+        notifier?.Notify(key, lastOptHasError ? "Còn thiết lập Wi-Fi cần khôi phục" : successTitle,
+            message, lastOptHasError ? ToolTipIcon.Error : ToolTipIcon.Info, 10);
     }
 
     async Task PollMonitorTick(bool forceRefresh = false)
@@ -922,7 +935,7 @@ sealed class MainForm : Form
                 bool triggerBoost = settings.AutoOptimizeOnGearUp && st.State == GearUpState.Boosting;
                 bool triggerGame = settings.AutoOptimizeOnGame && st.GameRunning;
 
-                if (!orchestrator.IsSessionActive && !userDisabledDuringSession && (triggerBoost || triggerGame))
+                if (!orchestrator.IsSessionActive && !orchestrator.HasPendingWifiRecovery && !userDisabledDuringSession && (triggerBoost || triggerGame))
                 {
                     if (WifiInfo.IsAdmin && currentWifi != null)
                     {
@@ -939,8 +952,9 @@ sealed class MainForm : Form
                 {
                     // Hold Wi-Fi power = Max Perf / PCIe ASPM = Off for the whole session, even if another app
                     // (1-Click Gaming Optimizer, Windows, a vendor tool) changes them or switches power plan mid-game.
-                    if (currentWifi is { } guardWifi && orchestrator.GameMode.Pending?.Active == true)
+                    if (orchestrator.GameMode.Pending?.Active == true)
                     {
+                        var guardWifi = currentWifi;
                         string? guardNote = await Task.Run(() => orchestrator.GameMode.EnsureApplied(guardWifi));
                         if (!string.IsNullOrEmpty(guardNote))
                             SetStatus(guardNote, StatusTone.Neutral);
@@ -1545,7 +1559,7 @@ sealed class MainForm : Form
 
     void CleanupTransientSync()
     {
-        if (!orchestrator.IsSessionActive) return;
+        if (!orchestrator.IsSessionActive && !orchestrator.HasPendingWifiRecovery) return;
         try
         {
             Task.Run(() => orchestrator.DisableSession(null)).Wait(TimeSpan.FromSeconds(8));

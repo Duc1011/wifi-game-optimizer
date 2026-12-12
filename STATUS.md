@@ -1,4 +1,17 @@
-# Wi-Fi Game Optimizer `v1.1` — Trạng thái & Kiểm chứng
+# Wi-Fi Game Optimizer — Trạng thái & Kiểm chứng
+
+## v1.2 · Rà soát ngày 12/12/2026
+
+- Đổi nhãn giao diện, metadata và bản Windows sang `1.2.0`. Các bản sao lưu v1.0/v1.1 vẫn đọc được.
+- Wi-Fi Game Mode lưu giá trị gốc trước mỗi lần ghi trên từng power plan, kể cả lần ghi của watchdog khi đổi plan. Nếu chỉ ghi được một nửa cặp AC/DC, app thử hoàn tác ngay. Mục hoàn tác lỗi được giữ lại để thử lại lần sau.
+- Kiểm trên bản sao repo Windows 11 bằng `build.ps1`, `tests/run-tests.ps1 -ForceOffline` (**43/43**) và `--check` (**62/62**). Ca khởi động dưới khay chạy trong bộ test. Kiểm hiệu lực ASPM khi chạy game và tương tác hai app trên phiên thật còn mở.
+
+## Ghi nhận v1.1
+
+## Bổ sung kiểm chứng khôi phục adapter và tải nền
+
+- Driver Wi-Fi giữ bản sao gốc của adapter trước. Lỗi sau khi ghi một phần được hoàn tác theo các giá trị ngay trước lần thử. Nếu RSC chưa khôi phục được, bản sao giữ phần RSC để thử tiếp.
+- Luồng giới hạn tải nền dùng chung bước chụp Metered/BITS trước khi ghi. Lỗi khôi phục giữ bản sao trên đĩa để retry. Windows logoff chỉ dọn những giá trị đã khôi phục thành công.
 
 ## 1. Bảo toàn mốc `v1.0` & Định danh `v1.1`
 

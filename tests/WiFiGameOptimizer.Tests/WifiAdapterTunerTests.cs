@@ -68,6 +68,60 @@ public sealed class WifiAdapterTunerTests
     }
 
     [TestMethod]
+    public async Task Apply_RollsBackAfterAPartialDriverWrite()
+    {
+        var wifi = MakeAdapter();
+        var backend = new TestNicBackend(wifi.Id) { ThrowAfterFirstProperty = true };
+        var tuner = new WifiAdapterTuner(new StateStore(tempDir), backend);
+        var originals = backend.ReadProperties(wifi.Id);
+
+        await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => tuner.Apply(wifi, WifiAdapterTuner.Recommend(originals)));
+
+        Assert.AreEqual(2, backend.WriteCount);
+        foreach (var prop in originals) Assert.AreEqual(prop.CurrentValue, backend.Props[prop.Keyword]);
+        Assert.IsNull(tuner.Backup);
+    }
+
+    [TestMethod]
+    public async Task Apply_DoesNotReplaceTheBackupOwnedByADifferentAdapter()
+    {
+        var original = MakeAdapter();
+        var next = MakeAdapter();
+        var store = new StateStore(tempDir);
+        var originalBackend = new TestNicBackend(original.Id);
+        var originalTuner = new WifiAdapterTuner(store, originalBackend);
+        await originalTuner.Apply(original, WifiAdapterTuner.Recommend(originalBackend.ReadProperties(original.Id)));
+        var backend = new TestNicBackend(next.Id);
+        var tuner = new WifiAdapterTuner(store, backend);
+
+        await Assert.ThrowsExceptionAsync<InvalidOperationException>(() =>
+            tuner.Apply(next, WifiAdapterTuner.Recommend(backend.ReadProperties(next.Id))));
+        Assert.AreEqual(0, backend.WriteCount);
+        Assert.AreEqual(original.Id, tuner.Backup!.AdapterId);
+    }
+
+    [TestMethod]
+    public async Task Restore_RetriesOnlyTheRscPartAfterRestoringDriverProperties()
+    {
+        var wifi = MakeAdapter();
+        var backend = new TestNicBackend(wifi.Id);
+        var tuner = new WifiAdapterTuner(new StateStore(tempDir), backend);
+        await tuner.Apply(wifi, WifiAdapterTuner.Recommend(backend.ReadProperties(wifi.Id)));
+        backend.ThrowNotSupportedOnRscWrite = true;
+
+        await Assert.ThrowsExceptionAsync<NotSupportedException>(() => tuner.Restore());
+        Assert.AreEqual(0, tuner.Backup!.OriginalValues.Count);
+        Assert.IsTrue(tuner.Backup.AppliedRsc);
+        backend.Props["LpsEn"] = "4";
+        backend.ThrowNotSupportedOnRscWrite = false;
+
+        await tuner.Restore();
+        Assert.AreEqual("4", backend.Props["LpsEn"]);
+        Assert.IsTrue(backend.RscIpv4);
+        Assert.IsNull(tuner.Backup);
+    }
+
+    [TestMethod]
     public async Task Apply_PreservesPreviousBackup_WhenExceptionOccursBeforeWriting()
     {
         var store = new StateStore(tempDir);

@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace WiFiGameOptimizer.Tests;
@@ -72,6 +73,128 @@ public sealed class PowerPlanCoexistenceTests
         Assert.AreEqual(3u, backend.DcPower);
         Assert.AreEqual(1u, backend.AcAspm);
         Assert.AreEqual(2u, backend.DcAspm);
+    }
+
+    [TestMethod]
+    public void Enable_AndWatchdog_SaveEachPlanBeforeWritingIt()
+    {
+        var wifi = MakeAdapter();
+        var backend = new TestWifiRuntimeBackend(wifi.Id);
+        var store = new StateStore(tempDir);
+        var gm = new WifiGameMode(store, backend);
+        PowerGuard? savedAtWrite = null;
+        backend.BeforeWifiPowerWrite = scheme =>
+        {
+            var onDisk = new StateStore(tempDir).Load<WifiGameModeBackup>("wifi-gamemode.json");
+            savedAtWrite = onDisk?.Guards?.SingleOrDefault(g => g.Kind == PowerKind.WifiPower && g.Scheme == scheme);
+        };
+
+        gm.Enable(wifi);
+        Assert.AreEqual(new PowerGuard(backend.PrimaryScheme, PowerKind.WifiPower, 2, 3, Applied: true), savedAtWrite);
+
+        var newPlan = Guid.NewGuid();
+        var values = backend.AddPlan(newPlan, 1, 3, 2, 2);
+        backend.ActiveScheme = newPlan;
+        gm.EnsureApplied(null); // The power plan remains guarded during a temporary Wi-Fi disconnect.
+
+        Assert.AreEqual(new PowerGuard(newPlan, PowerKind.WifiPower, 1, 3, Applied: true), savedAtWrite);
+        Assert.AreEqual(0u, values.AcPower);
+        Assert.AreEqual(0u, values.DcPower);
+    }
+
+    [TestMethod]
+    public void PartialPowerWrite_IsRolledBackBeforeOtherSessionTweaksContinue()
+    {
+        var wifi = MakeAdapter();
+        var backend = new TestWifiRuntimeBackend(wifi.Id) { FailWifiAfterAcWriteOnce = true };
+        var gm = new WifiGameMode(new StateStore(tempDir), backend);
+
+        gm.Enable(wifi);
+
+        Assert.AreEqual(2u, backend.AcPower, "AC may change even if the pair write fails.");
+        Assert.AreEqual(3u, backend.DcPower);
+        Assert.AreEqual(0u, backend.AcAspm, "Other session settings should still apply.");
+    }
+
+    [TestMethod]
+    public void WatchdogPartialPowerWriteOnNewPlan_RestoresBeforeYielding()
+    {
+        var wifi = MakeAdapter();
+        var backend = new TestWifiRuntimeBackend(wifi.Id);
+        var gm = new WifiGameMode(new StateStore(tempDir), backend);
+        gm.Enable(wifi);
+        var newPlan = Guid.NewGuid();
+        var values = backend.AddPlan(newPlan, 1, 3, 2, 2);
+        backend.ActiveScheme = newPlan;
+        backend.FailWifiAfterAcWriteOnce = true;
+
+        gm.EnsureApplied(wifi);
+
+        Assert.AreEqual(1u, values.AcPower);
+        Assert.AreEqual(3u, values.DcPower);
+        Assert.AreEqual(0u, values.AcAspm);
+        Assert.IsTrue(gm.Pending!.Guards!.Single(g => g.Scheme == newPlan && g.Kind == PowerKind.WifiPower).Yielded);
+    }
+
+    [TestMethod]
+    public void FailedRestore_RetainsPendingPlanAndCanBeRetriedAfterRestart()
+    {
+        var wifi = MakeAdapter();
+        var backend = new TestWifiRuntimeBackend(wifi.Id);
+        var gm = new WifiGameMode(new StateStore(tempDir), backend);
+        gm.Enable(wifi);
+        backend.AspmWriteReturnsFalse = true;
+
+        StringAssert.Contains(gm.Disable(), "vẫn giữ bản sao lưu");
+        Assert.AreEqual(0u, backend.AcAspm);
+        Assert.IsFalse(gm.Pending!.Active);
+        Assert.AreEqual(PowerKind.PcieAspm, gm.Pending!.Guards!.Single().Kind);
+
+        backend.AspmWriteReturnsFalse = false;
+        var restarted = new WifiGameMode(new StateStore(tempDir), backend);
+        restarted.RecoverIfPending();
+        Assert.AreEqual(1u, backend.AcAspm);
+        Assert.AreEqual(2u, backend.DcAspm);
+        Assert.IsNull(restarted.Pending);
+    }
+
+    [TestMethod]
+    public void FailedPowerRefresh_ReattemptsActivationEvenWhenStoredIndicesAlreadyMatch()
+    {
+        var wifi = MakeAdapter();
+        var backend = new TestWifiRuntimeBackend(wifi.Id);
+        var gm = new WifiGameMode(new StateStore(tempDir), backend);
+        gm.Enable(wifi);
+        backend.FailWifiAfterBothWritesOnce = true;
+        gm.Disable();
+        Assert.AreEqual(2u, backend.AcPower);
+        Assert.AreEqual(3u, backend.DcPower);
+        Assert.IsTrue(gm.Pending!.Guards!.Single().RestoreAttempted);
+
+        new WifiGameMode(new StateStore(tempDir), backend).RecoverIfPending();
+
+        Assert.AreEqual(1, backend.RefreshPowerCalls);
+        Assert.IsNull(new WifiGameMode(new StateStore(tempDir), backend).Pending);
+    }
+
+    [TestMethod]
+    public void DeletedOldPlan_DoesNotLeaveAnUnrecoverableBackup()
+    {
+        var wifi = MakeAdapter();
+        var backend = new TestWifiRuntimeBackend(wifi.Id);
+        var gm = new WifiGameMode(new StateStore(tempDir), backend);
+        gm.Enable(wifi);
+        var newPlan = Guid.NewGuid();
+        backend.AddPlan(newPlan, 1, 3, 2, 2);
+        backend.ActiveScheme = newPlan;
+        backend.RemovePlan(backend.PrimaryScheme);
+
+        gm.EnsureApplied(wifi);
+        gm.Disable();
+
+        Assert.IsNull(gm.Pending);
+        Assert.AreEqual(newPlan, backend.ActiveScheme);
+        Assert.AreEqual(1u, backend.PlanOf(newPlan).AcPower);
     }
 
     [TestMethod]

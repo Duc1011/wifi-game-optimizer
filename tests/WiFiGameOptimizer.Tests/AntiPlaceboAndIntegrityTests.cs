@@ -59,25 +59,25 @@ public sealed class AntiPlaceboAndIntegrityTests
     }
 
     [TestMethod]
-    public void VersionIdentifiers_AreConsistentAtV11()
+    public void VersionIdentifiers_AreConsistentAtV12()
     {
-        Assert.AreEqual("v1.1", Program.AppVersion);
+        Assert.AreEqual("v1.2", Program.AppVersion);
 
         string? repoRoot = FindRepoRoot();
         Assert.IsNotNull(repoRoot);
 
         string csproj = File.ReadAllText(Path.Combine(repoRoot!, "WiFiGameOptimizer.csproj"), Encoding.UTF8);
         StringAssert.Contains(csproj, "<TargetFramework>net8.0-windows</TargetFramework>");
-        StringAssert.Contains(csproj, "<Version>1.1.0</Version>");
+        StringAssert.Contains(csproj, "<Version>1.2.0</Version>");
 
         string asmInfo = File.ReadAllText(Path.Combine(repoRoot!, "src", "AssemblyInfo.cs"), Encoding.UTF8);
-        StringAssert.Contains(asmInfo, "1.1.0.0");
+        StringAssert.Contains(asmInfo, "1.2.0.0");
 
         string manifest = File.ReadAllText(Path.Combine(repoRoot!, "assets", "app.manifest"), Encoding.UTF8);
-        StringAssert.Contains(manifest, "version=\"1.1.0.0\"");
+        StringAssert.Contains(manifest, "version=\"1.2.0.0\"");
 
         string launcher = File.ReadAllText(Path.Combine(repoRoot!, "tools", "Launcher.cs"), Encoding.UTF8);
-        StringAssert.Contains(launcher, "1.1.0.0");
+        StringAssert.Contains(launcher, "1.2.0.0");
     }
 
     [TestMethod]

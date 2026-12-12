@@ -26,7 +26,7 @@ function Get-RunningAppProcesses([string[]]$targetDirs) {
     return $procs
 }
 
-Write-Host 'Dang go cai dat Wi-Fi Game Optimizer v1.1...' -ForegroundColor Cyan
+Write-Host 'Dang go cai dat Wi-Fi Game Optimizer v1.2...' -ForegroundColor Cyan
 $targetDirs = @($InstallDir, $legacyInstallDir) | Select-Object -Unique
 foreach ($dir in $targetDirs) {
     $dll = Join-Path $dir 'WiFiGameOptimizer.dll'

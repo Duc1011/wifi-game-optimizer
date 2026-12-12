@@ -35,6 +35,10 @@ internal sealed class TestWifiRuntimeBackend(Guid adapter) : IWifiRuntimeBackend
     public bool AspmSupported { get; set; } = true;
     public bool AspmWriteReturnsFalse { get; set; }
     public bool FailPowerVerify { get; set; }
+    public bool FailWifiAfterAcWriteOnce { get; set; }
+    public bool FailWifiAfterBothWritesOnce { get; set; }
+    public Action<Guid>? BeforeWifiPowerWrite { get; set; }
+    public int RefreshPowerCalls { get; private set; }
     public bool HandleOpen { get; private set; }
     public int ReleaseCount { get; private set; }
     public int WlanWriteCount { get; private set; }
@@ -44,19 +48,23 @@ internal sealed class TestWifiRuntimeBackend(Guid adapter) : IWifiRuntimeBackend
     /// <summary>The plan Windows treats as active. Only tests change it (as another app switching plans would).</summary>
     public Guid ActiveScheme { get; set; }
     readonly Dictionary<Guid, Plan> plans = new();
+    bool initialized;
 
     Plan Primary
     {
         get
         {
-            if (!plans.TryGetValue(PrimaryScheme, out var p))
-            {
-                p = new Plan();
-                plans[PrimaryScheme] = p;
-                if (ActiveScheme == Guid.Empty) ActiveScheme = PrimaryScheme;
-            }
-            return p;
+            EnsurePrimaryPlan();
+            return plans[PrimaryScheme];
         }
+    }
+
+    void EnsurePrimaryPlan()
+    {
+        if (initialized) return;
+        initialized = true;
+        plans.Add(PrimaryScheme, new Plan());
+        if (ActiveScheme == Guid.Empty) ActiveScheme = PrimaryScheme;
     }
 
     public uint AcPower { get => Primary.AcPower; set => Primary.AcPower = value; }
@@ -66,15 +74,22 @@ internal sealed class TestWifiRuntimeBackend(Guid adapter) : IWifiRuntimeBackend
 
     public Plan AddPlan(Guid scheme, uint acPower, uint dcPower, uint acAspm, uint dcAspm)
     {
-        _ = Primary;
+        EnsurePrimaryPlan();
         var p = new Plan { AcPower = acPower, DcPower = dcPower, AcAspm = acAspm, DcAspm = dcAspm };
         plans[scheme] = p;
         return p;
     }
 
     public Plan PlanOf(Guid scheme) => plans[scheme];
+    public void RemovePlan(Guid scheme) => plans.Remove(scheme);
+    public bool IsPowerSchemeMissing(Guid scheme) => !plans.ContainsKey(scheme);
+    public bool RefreshCurrentPowerScheme(Guid scheme)
+    {
+        if (ActiveScheme == scheme) RefreshPowerCalls++;
+        return true;
+    }
 
-    Plan ActivePlan { get { _ = Primary; return plans[ActiveScheme]; } }
+    Plan ActivePlan { get { EnsurePrimaryPlan(); return plans[ActiveScheme]; } }
 
     public bool? ReadWlanBool(Guid id, int opcode, out uint error)
     {
@@ -107,17 +122,28 @@ internal sealed class TestWifiRuntimeBackend(Guid adapter) : IWifiRuntimeBackend
 
     public (uint Ac, uint Dc)? ReadWifiPowerPlanFor(Guid scheme)
     {
-        _ = Primary;
+        EnsurePrimaryPlan();
         return plans.TryGetValue(scheme, out var p) ? (p.AcPower, p.DcPower) : null;
     }
 
     public bool WriteWifiPowerPlan(Guid s, uint ac, uint dc)
     {
-        _ = Primary;
+        EnsurePrimaryPlan();
         if (!plans.TryGetValue(s, out var p)) return false;
         if (FailPowerVerify) return true;
+        BeforeWifiPowerWrite?.Invoke(s);
         p.AcPower = ac;
+        if (FailWifiAfterAcWriteOnce)
+        {
+            FailWifiAfterAcWriteOnce = false;
+            return false;
+        }
         p.DcPower = dc;
+        if (FailWifiAfterBothWritesOnce)
+        {
+            FailWifiAfterBothWritesOnce = false;
+            return false;
+        }
         return true;
     }
 
@@ -130,14 +156,14 @@ internal sealed class TestWifiRuntimeBackend(Guid adapter) : IWifiRuntimeBackend
 
     public (uint Ac, uint Dc)? ReadPcieAspmFor(Guid scheme)
     {
-        _ = Primary;
+        EnsurePrimaryPlan();
         if (!AspmSupported) return null;
         return plans.TryGetValue(scheme, out var p) ? (p.AcAspm, p.DcAspm) : null;
     }
 
     public bool WritePcieAspm(Guid s, uint ac, uint dc)
     {
-        _ = Primary;
+        EnsurePrimaryPlan();
         if (!AspmSupported || AspmWriteReturnsFalse || !plans.TryGetValue(s, out var p)) return false;
         p.AcAspm = ac;
         p.DcAspm = dc;
@@ -153,6 +179,7 @@ internal sealed class TestNicBackend : INicPropertyBackend
     public bool GatewayReachable { get; set; } = true;
     public int WriteCount { get; set; }
     public bool ThrowOnWrite { get; set; }
+    public bool ThrowAfterFirstProperty { get; set; }
     public bool RscSupported { get; set; } = true;
     public bool ThrowNotSupportedOnRscWrite { get; set; }
     public bool RscIpv4 { get; set; } = true;
@@ -186,7 +213,15 @@ internal sealed class TestNicBackend : INicPropertyBackend
         if (id != adapter) throw new InvalidOperationException("Wrong adapter");
         if (ThrowOnWrite) throw new InvalidOperationException("Simulated pre-write failure");
         WriteCount++;
-        foreach (var (k, v) in values) Props[k] = v;
+        foreach (var (k, v) in values)
+        {
+            Props[k] = v;
+            if (ThrowAfterFirstProperty)
+            {
+                ThrowAfterFirstProperty = false;
+                throw new InvalidOperationException("Simulated failure after a partial write");
+            }
+        }
         return Task.CompletedTask;
     }
 
@@ -251,6 +286,8 @@ internal sealed class TestBgThrottleBackend : IBgThrottleBackend
     public string[]? LastResumedBits { get; private set; }
     public int EnableSuppressionCount { get; private set; }
     public int DisableSuppressionCount { get; private set; }
+    public Action? OnEnableSuppression { get; set; }
+    public bool ThrowOnDisableSuppression { get; set; }
 
     public Task CreateThrottles(BgThrottleRule[] rules)
     {
@@ -266,20 +303,25 @@ internal sealed class TestBgThrottleBackend : IBgThrottleBackend
         return Task.CompletedTask;
     }
 
-    public Task<(string? OrigCost, string[] SuspendedBits)> EnableDownloadSuppression(string? profileName)
+    public Task<DownloadSuppressionSnapshot> CaptureDownloadSuppression(string? profileName)
+    {
+        string? orig = CurrentCost;
+        return Task.FromResult(new DownloadSuppressionSnapshot(profileName, orig == "Fixed" ? null : orig, SuspendedBits));
+    }
+
+    public Task EnableDownloadSuppression(DownloadSuppressionSnapshot snapshot)
     {
         EnableSuppressionCount++;
-        string? orig = CurrentCost;
-        if (!string.IsNullOrWhiteSpace(orig) && !string.Equals(orig, "Fixed", StringComparison.OrdinalIgnoreCase))
+        if (snapshot.OriginalCost != null)
             CurrentCost = "Fixed";
-        else
-            orig = null;
-        return Task.FromResult((orig, SuspendedBits));
+        OnEnableSuppression?.Invoke();
+        return Task.CompletedTask;
     }
 
     public Task DisableDownloadSuppression(string? profileName, string? origCost, string[]? suspendedBits)
     {
         DisableSuppressionCount++;
+        if (ThrowOnDisableSuppression) throw new InvalidOperationException("Simulated restore failure");
         if (!string.IsNullOrWhiteSpace(origCost))
             CurrentCost = origCost;
         LastResumedBits = suspendedBits;

@@ -7,6 +7,7 @@
 > - **`WiFiGameOptimizer-v1.2.0-win-x64-Portable.zip`** *(giống Standalone kèm hướng dẫn nhanh)*.
 > - **`WiFiGameOptimizer-v1.2.0-win-x64-Lite.zip`** *(bản nhẹ dành cho máy đã cài sẵn .NET 8 Desktop Runtime)*.
 > - Tải tại: https://github.com/Duc1011/wifi-game-optimizer/releases
+> - *Lưu ý:* Nếu Windows SmartScreen hiện cảnh báo lần đầu, chọn **More info → Run anyway** (app mã nguồn mở, không ký số thương mại; có thể kiểm tra hash bằng `SHA256SUMS.txt`).
 
 > **Bảo toàn mốc `v1.0` & `v1.1`:** Mốc `v1.0` được lưu tại commit `b5f2583` (`git tag -a v1.0 b5f2583`), mốc `v1.1` tại nhánh/tag `v1.1`. Bản `v1.2` (`1.2.0`) đọc được đầy đủ tệp cấu hình và sao lưu cũ trong `%LOCALAPPDATA%\WiFiGameOptimizer\`.
 
@@ -133,3 +134,9 @@ Xuất ra `release\`: `Standalone.exe` (tự chứa .NET 8 Runtime, chạy ngay 
 .\Install-App.ps1
 .\Uninstall-App.ps1
 ```
+
+---
+
+## Giấy phép (License)
+
+Dự án được phát hành theo giấy phép **MIT** — xem chi tiết tại [LICENSE](LICENSE).

@@ -144,4 +144,23 @@ public sealed class WifiAdapterTunerTests
         Assert.IsTrue(tuner.Backup!.Verified);
         Assert.AreEqual(savedOrigLps, tuner.Backup.OriginalValues["LpsEn"]);
     }
+
+    [TestMethod]
+    public void Recommend_SupportsMediaTekQualcommAndBroadcomProperties()
+    {
+        var props = new[]
+        {
+            new NicProperty("UapsdCapable", "U-APSD Support", "1", "Enabled", new() { ["0"] = "Disabled", ["1"] = "Enabled" }),
+            new NicProperty("RoamingAggressiveness", "Roaming Aggressiveness", "3", "Medium", new() { ["1"] = "Lowest", ["3"] = "Medium" }),
+            new NicProperty("PowerSaveMode", "Power Save Mode", "1", "Normal", new() { ["0"] = "Off", ["1"] = "Normal" }),
+            new NicProperty("DynamicMimoPowerSave", "Dynamic MIMO Power Save", "1", "Enabled", new() { ["0"] = "Disabled", ["1"] = "Enabled" }),
+            new NicProperty("D0PacketCoalescing", "D0 Packet Coalescing", "1", "Enabled", new() { ["0"] = "Disabled", ["1"] = "Enabled" }),
+            new NicProperty("MinimumPowerConsumption", "Minimum Power Consumption", "1", "Enabled", new() { ["0"] = "Disabled", ["1"] = "Enabled" }),
+            new NicProperty("BandPreference", "Band Preference", "0", "Auto", new() { ["0"] = "Auto", ["2"] = "Prefer 5GHz" })
+        };
+
+        var recs = WifiAdapterTuner.Recommend(props);
+        Assert.AreEqual(7, recs.Length);
+        Assert.AreEqual(7, recs.Count(r => !r.AlreadyOptimal));
+    }
 }

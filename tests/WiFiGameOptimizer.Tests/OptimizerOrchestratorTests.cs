@@ -28,7 +28,7 @@ public sealed class OptimizerOrchestratorTests
         var bg = new TestBgThrottleBackend();
         var orch = new OptimizerOrchestrator(new StateStore(tempDir), rt, nic, qos, bg);
 
-        var result = await orch.EnableAll(wifi, new OptimizerSettings(), allowAdapterRestart: false);
+        var result = await orch.EnableAll(wifi, new OptimizerSettings { GameExecutable = "wwm.exe" }, allowAdapterRestart: false);
 
         Assert.IsFalse(result.HasErrors);
         Assert.AreEqual(0, nic.WriteCount);
@@ -53,7 +53,7 @@ public sealed class OptimizerOrchestratorTests
             new TestNicBackend(wifi.Id),
             qos,
             bg);
-        var settings = new OptimizerSettings();
+        var settings = new OptimizerSettings { GameExecutable = "wwm.exe" };
 
         int calls = 0;
         var resQosOk = await orch.ApplyCombinedSessionAsync(settings, (_, _) =>
@@ -96,7 +96,7 @@ public sealed class OptimizerOrchestratorTests
         var qos = new TestGameQosBackend();
         var bg = new TestBgThrottleBackend();
         var orch = new OptimizerOrchestrator(new StateStore(tempDir), rt, nic, qos, bg);
-        var settings = new OptimizerSettings();
+        var settings = new OptimizerSettings { GameExecutable = "wwm.exe" };
 
         await orch.EnableAll(wifi, settings, allowAdapterRestart: false);
         Assert.IsFalse(orch.IsThrottlePaused);
@@ -128,7 +128,7 @@ public sealed class OptimizerOrchestratorTests
         var qos = new TestGameQosBackend();
         var bg = new TestBgThrottleBackend();
         var orch = new OptimizerOrchestrator(new StateStore(tempDir), rt, nic, qos, bg);
-        var settings = new OptimizerSettings();
+        var settings = new OptimizerSettings { GameExecutable = "wwm.exe" };
 
         var t1 = orch.EnableAll(wifi, settings, allowAdapterRestart: false);
         var t2 = orch.DisableSession();

@@ -1,8 +1,14 @@
 # Wi-Fi Game Optimizer `v1.2`
 
-Ứng dụng Windows 10/11 (WinForms .NET 8 / x64, zero NuGet) tối giản **1 màn hình ghim Taskbar — 1 chạm tối ưu mạng Wi-Fi cho chơi game**, tối ưu chuyên sâu cho **Realtek RTL8852BE Wi-Fi 6**, **Where Winds Meet (`wwm.exe`)** và **GearUP Booster** (`gearup_booster.exe` / `gunetfilter`), tuyệt đối **không bloat / không thêm tab đo đạc** và **chống placebo 100%**.
+Ứng dụng Windows 10/11 64-bit (WinForms .NET 8 / x64, zero NuGet) tối giản **1 màn hình ghim Taskbar — 1 chạm tối ưu mạng Wi-Fi cho chơi game**, tương thích đa hãng card Wi-Fi (**Intel, Realtek, MediaTek, Qualcomm/Killer, Broadcom**), dùng được cho **mọi tựa game** (và tự động hỗ trợ **GearUP Booster** nếu có cài), tuyệt đối **không bloat / không thêm tab đo đạc** và **chống placebo 100%**.
 
-> **Bảo toàn mốc `v1.0`:** Mốc `v1.0` được lưu tại commit `b5f2583` (`git tag -a v1.0 b5f2583`). Bản `v1.2` (`1.2.0`) đọc được các tệp cấu hình và sao lưu từ `v1.0` và `v1.1` trong `%LOCALAPPDATA%\WiFiGameOptimizer\`.
+> **Tải bản Release (chạy ngay trên mọi máy Windows 10/11 64-bit):**
+> - **`WiFiGameOptimizer-v1.2.0-win-x64-Standalone.exe`** *(khuyên dùng — 1 tệp duy nhất, đã gói sẵn .NET 8 Runtime, tải về chạy ngay trên mọi máy không cần cài thêm gì)*.
+> - **`WiFiGameOptimizer-v1.2.0-win-x64-Portable.zip`** *(giống Standalone kèm hướng dẫn nhanh)*.
+> - **`WiFiGameOptimizer-v1.2.0-win-x64-Lite.zip`** *(bản nhẹ dành cho máy đã cài sẵn .NET 8 Desktop Runtime)*.
+> - Tải tại: https://github.com/Duc1011/wifi-game-optimizer/releases
+
+> **Bảo toàn mốc `v1.0` & `v1.1`:** Mốc `v1.0` được lưu tại commit `b5f2583` (`git tag -a v1.0 b5f2583`), mốc `v1.1` tại nhánh/tag `v1.1`. Bản `v1.2` (`1.2.0`) đọc được đầy đủ tệp cấu hình và sao lưu cũ trong `%LOCALAPPDATA%\WiFiGameOptimizer\`.
 
 ---
 
@@ -116,7 +122,13 @@ dotnet build WiFiGameOptimizer.sln -c Release
 dotnet test WiFiGameOptimizer.sln -c Release --no-build
 ```
 
-### Cài đặt / Gỡ cài đặt
+### Đóng gói Release đa máy (Standalone + Portable + Lite)
+```powershell
+.\release.ps1 -Version 1.2.0
+```
+Xuất ra `release\`: `Standalone.exe` (tự chứa .NET 8 Runtime, chạy ngay mọi máy Windows 10/11 x64), `Portable.zip`, `Lite.zip` và `SHA256SUMS.txt`. Đẩy tag `v*` lên GitHub sẽ tự động chạy `.github\workflows\release.yml` để tạo GitHub Release.
+
+### Cài đặt / Gỡ cài đặt (máy dev)
 ```powershell
 .\Install-App.ps1
 .\Uninstall-App.ps1

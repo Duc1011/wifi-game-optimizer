@@ -84,7 +84,7 @@ sealed class MainForm : Form
     readonly CheckBox chkDscp = MakeCheck();
     readonly Label lblDscp = MakeCheckTitle("Ưu tiên gói Game (WMM/DSCP)");
     readonly Label badgeDscp = Theme.Label("Chưa bật", 9, true, Theme.Muted);
-    readonly TextBox exeBox = Theme.Text("wwm.exe", 150);
+    readonly TextBox exeBox = Theme.Text("", 150);
     readonly Button browseExeBtn = Theme.Button("Chọn .exe");
     readonly ComboBox dscpCombo = new()
     {
@@ -386,6 +386,7 @@ sealed class MainForm : Form
         chkDscp.Checked = settings.AutoDscp;
         chkBgThrottle.Checked = settings.AutoBgThrottle;
         exeBox.Text = settings.GameExecutable;
+        exeBox.PlaceholderText = "VD: valorant.exe, cs2.exe…";
         dscpCombo.SelectedIndex = settings.DscpValue == 34 ? 1 : 0;
 
         chkGameMode.CheckedChanged += (_, _) => PersistMainSettings();

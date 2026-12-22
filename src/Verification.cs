@@ -186,7 +186,7 @@ static class Verification
             var fakeBg = new FakeBgThrottleBackend { CurrentCost = "Unrestricted", SuspendedBits = new[] { "11111111-1111-1111-1111-111111111111" } };
             var fakeRt = new FakeWifiRuntimeBackend(wifiMock.Id) { BackgroundScan = true, MediaStreaming = false, AcPower = 2, DcPower = 2, AcAspm = 1, DcAspm = 2 };
             var orch = new OptimizerOrchestrator(orchStore, fakeRt, fakeNic, fakeQos, fakeBg);
-            var settings = new OptimizerSettings();
+            var settings = new OptimizerSettings { GameExecutable = "wwm.exe" };
 
             // allowAdapterRestart: false must skip BOTH NicTuner.Apply (WriteCount==0) AND WriteRscState (RscWriteCount==0).
             var rNoRestart = await orch.EnableAll(wifiMock, settings, allowAdapterRestart: false);

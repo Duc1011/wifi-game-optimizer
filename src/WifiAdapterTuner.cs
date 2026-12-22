@@ -65,36 +65,36 @@ sealed class WifiAdapterTuner
             string kw = p.Keyword;
             string dn = p.DisplayName;
 
-            if (Matches(kw, dn, "PreferBand", "PreferredBand", "RoamingPreferredBandType"))
+            if (Matches(kw, dn, "PreferBand", "PreferredBand", "RoamingPreferredBandType", "BandPreference"))
             {
                 var opt = Pick(p.Options, "5g", "5 ghz", "5g first", "prefer 5g")
                     ?? Pick(p.Options, "6g", "6 ghz");
                 AddIfValid(opt, "Ưu tiên băng tần 5 GHz (ổn định hơn 2,4 GHz cho game).");
             }
-            else if (Matches(kw, dn, "RegRoamLevel", "RoamAggressiveness", "RoamingSensitivityLevel"))
+            else if (Matches(kw, dn, "RegRoamLevel", "RoamAggressiveness", "RoamingAggressiveness", "RoamingSensitivityLevel", "RoamTrigger"))
             {
                 var opt = Pick(p.Options, "lowest", "2. lowest")
                     ?? Pick(p.Options, "medium-low", "low")
                     ?? Pick(p.Options, "disable");
                 AddIfValid(opt, "Giảm nhảy AP giữa trận khi ngồi chơi cố định.");
             }
-            else if (Matches(kw, dn, "LpsEn", "PowerSavingMode", "UapsdEnabled", "*PowerSave"))
+            else if (Matches(kw, dn, "MIMOPowerSaveMode", "SmpsMode", "DynamicMimoPowerSave"))
+            {
+                var opt = Pick(p.Options, "no smps", "disabled", "disable");
+                AddIfValid(opt, "Giữ đủ luồng MIMO liên tục, tránh trễ đánh thức.");
+            }
+            else if (Matches(kw, dn, "LpsEn", "PowerSavingMode", "PowerSaveMode", "UapsdEnabled", "uAPSDSupport", "UapsdCapable", "MinimumPowerConsumption", "*PowerSave"))
             {
                 var opt = Pick(p.Options, "disabled", "disable", "off")
                     ?? Pick(p.Options, "low");
                 AddIfValid(opt, "Giảm tiết kiệm điện radio để tránh jitter.");
-            }
-            else if (Matches(kw, dn, "MIMOPowerSaveMode", "SmpsMode"))
-            {
-                var opt = Pick(p.Options, "no smps", "disabled", "disable");
-                AddIfValid(opt, "Giữ đủ luồng MIMO liên tục, tránh trễ đánh thức.");
             }
             else if (Matches(kw, dn, "TransmitPower", "TxPowerLevel"))
             {
                 var opt = Pick(p.Options, "highest", "5. highest", "100%", "max");
                 AddIfValid(opt, "Giữ công suất phát ổn định tối đa.");
             }
-            else if (Matches(kw, dn, "*PacketCoalescing", "PacketCoalescing"))
+            else if (Matches(kw, dn, "*PacketCoalescing", "PacketCoalescing", "D0PacketCoalescing"))
             {
                 var opt = Pick(p.Options, "disabled", "disable", "off");
                 AddIfValid(opt, "Tắt gom gói để gửi gói game ngay lập tức.");

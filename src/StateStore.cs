@@ -19,9 +19,9 @@ sealed record OptimizerSettings
     public bool AutoDriver { get; init; } = true;
     public bool AutoDscp { get; init; } = true;
     public bool AutoBgThrottle { get; init; } = true;
-    public string GameExecutable { get; init; } = "wwm.exe";
+    public string GameExecutable { get; init; } = "";
     public int DscpValue { get; init; } = 46;
-    public string ThrottleApps { get; init; } = "opera.exe, chrome.exe, msedge.exe, OneDrive.exe, wpscloudsvr.exe, steam.exe, Zalo.exe";
+    public string ThrottleApps { get; init; } = "OneDrive.exe, steam.exe, EpicGamesLauncher.exe, chrome.exe, msedge.exe, opera.exe, qbittorrent.exe";
     public int ThrottleMbps { get; init; } = 3;
     public bool MinimizeToTrayWhenActive { get; init; } = true;
     public bool AutoDscpGearUp { get; init; } = true;
